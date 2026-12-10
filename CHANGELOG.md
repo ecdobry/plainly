@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/ecdobry/plainly/compare/v0.1.0...v0.1.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** build the macOS release on macos-latest ([aff14e1](https://github.com/ecdobry/plainly/commit/aff14e1843ef4d6a93564b8d5de5cb5a83aa9878))
+
 ## 0.1.0 (2026-12-10)
 
 
