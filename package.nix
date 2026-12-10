@@ -14,6 +14,8 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
+      # A test checks that the README's settings examples parse.
+      ./README.md
       ./rustfmt.toml
       ./src
     ];

@@ -40,11 +40,11 @@ Code rules run on every change:
 
 | Rule | Flags | Fix |
 |---|---|---|
-| `long-sentence` | A sentence over 25 words | None |
+| `long-sentence` | A sentence over 25 words, by default | None |
 | `numeric-date` | `2026-10-09` as a warning. `10-09` as a hint, because it can be a range such as "10-15 minutes". | Writes `Oct 9, 2026` or `Oct 9`. Only the fix for the full date is preferred. |
-| `filler-word` | Words such as "really", "very" or "basically" | Deletes the word and a comma that goes with it. At the start of a sentence, it capitalizes the next word. |
+| `filler-word` | Words such as "really", "very" or "basically". You can replace the list. | Deletes the word and a comma that goes with it. At the start of a sentence, it capitalizes the next word. |
 
-Judgment rules run when a document opens and when it is saved. plainly sends each paragraph of four or more words to a System One decision model once, and asks every judgment question in that one request:
+Judgment rules run when a document opens and when it is saved. By default, plainly sends each paragraph of four or more words to a System One decision model once. It asks every enabled judgment question in that one request:
 
 | Rule | Asks |
 |---|---|
@@ -53,13 +53,85 @@ Judgment rules run when a document opens and when it is saved. plainly sends eac
 | `mechanism-first` | Does a consequence come before its cause? |
 | `hedging` | Do qualifiers add words but no information? |
 
-A violation probability of 80% or more is a warning. From 50% to 80% it is a hint. Below 50% plainly shows nothing. A judgment marks the whole paragraph, because the model answers for the paragraph and not for a span.
+By default, a violation probability of 80% or more is a warning. From 50% to 80% it is a hint. Below 50% plainly shows nothing. A judgment marks the whole paragraph, because the model answers for the paragraph and not for a span.
 
 plainly sends one paragraph at a time. It drops a waiting paragraph once no open document holds it. When the key, the network or the rate limit fails a request, plainly drops every waiting paragraph and tries them again on the next save.
 
 plainly skips fenced and indented code blocks, inline code, URLs, Markdown headings and tables, front matter, and the comment lines that git and jj add.
 
+To turn a rule off, change a limit or add a judgment question, see [Configuration](#configuration).
+
 ## Configuration
+
+You can change the rules in two places: your editor's settings for plainly, and a `plainly.toml` file in your project. Both take the same fields. The editor sends them as JSON in `initializationOptions`, and the file holds them as TOML.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `disable` | `[]` | Rule ids to turn off. Any code or judgment rule id works, including the id of a question you add. |
+| `fillers` | The built-in list | The filler words. This list replaces the built-in list. Case does not matter. |
+| `max_sentence_words` | `25` | The most words a sentence can have before `long-sentence` flags it. It must be at least 1. |
+| `warning_at` | `0.8` | The violation probability at which a judgment becomes a warning. |
+| `hint_at` | `0.5` | The violation probability at which a judgment becomes a hint. It must not be above `warning_at`. Both are between 0 and 1. |
+| `min_words` | `4` | The fewest words a paragraph needs before plainly asks the model about it. |
+| `question` | The four built-in questions | Judgment questions to add. Each one needs `rule`, `message`, `instructions`, `clear` and `violation`, and none can be empty. A question with a built-in rule id replaces that rule. |
+
+This `plainly.toml` turns off two rules, shortens sentences and adds a question:
+
+```toml
+disable = ["hedging", "numeric-date"]
+max_sentence_words = 20
+
+[[question]]
+rule = "jargon"
+message = "Jargon a new reader won't know. Define it or use a plain word."
+instructions = "Does this paragraph use jargon without defining it?"
+clear = "Every term is common or defined where it first appears."
+violation = "A term a new reader would not know appears without a definition."
+```
+
+In Helix, the `config` table of the language server holds the same fields:
+
+```toml
+[language-server.plainly]
+command = "plainly"
+config = { disable = ["filler-word"], warning_at = 0.9, hint_at = 0.6 }
+```
+
+### Precedence
+
+plainly applies three sources in order. Each later source overrides the fields it sets and keeps the rest:
+
+1. The built-in defaults.
+2. The editor's settings.
+3. The nearest `plainly.toml`.
+
+`disable` is the exception. It collects the rule ids from every source, so a file cannot turn a rule back on. Questions merge by `rule`: a later source replaces a question with the same id and adds the rest.
+
+### Where plainly looks
+
+For each document, plainly looks for `plainly.toml` in the document's folder and then in each parent folder, up to the filesystem root. It uses the first one it finds. If it finds none, it looks directly inside each workspace folder that the editor sent. An editor that sends no workspace folders sends a root folder instead, and plainly looks there. This fallback covers git commit messages and jj descriptions that the editor opens from a temporary folder.
+
+plainly reads the file when a document opens and when you save it. It reads the file again only after the file changes. plainly reads the editor's settings once, at start-up, so restart the language server after you change them.
+
+### Errors
+
+A bad source never stops plainly. plainly logs one error that names the source, the line and the field. For example:
+
+```text
+plainly: /repo/plainly.toml:2: `max_words`: unknown field `max_words`, expected one of … Using the settings without this file.
+```
+
+plainly then uses the sources below the bad one, and the code rules keep running. The editor's settings are JSON, so their errors have no line.
+
+plainly rejects a source that has:
+
+- A field it does not know, in the file or in a question.
+- A value of the wrong type, or a TOML syntax error.
+- A threshold outside 0 to 1, or `hint_at` above `warning_at`.
+- A `max_sentence_words` of 0.
+- A question with a missing or empty field.
+
+## Endpoint
 
 The judgment rules need all of these variables. None has a default.
 

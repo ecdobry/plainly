@@ -2,11 +2,13 @@
 //! diagnostics.
 //!
 //! Code rules run on every change. Judgment rules run on open and on save, one paragraph per
-//! request, on a worker thread. Verdicts are cached by the paragraph's text, so a paragraph is
-//! judged again only after it changes.
+//! request, on a worker thread. Verdicts are cached by the paragraph's text and the questions
+//! asked, so a paragraph is judged again only after it or its questions change.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, never, select, unbounded};
@@ -26,7 +28,8 @@ use lsp_types::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::judge::{self, Endpoint, JudgeError, Verdict};
+use crate::config::{self, Config, Settings};
+use crate::judge::{Endpoint, JudgeError, Question, Verdict};
 use crate::position::{Encoding, LineIndex};
 use crate::rules;
 use crate::text::{self, Language};
@@ -39,29 +42,49 @@ struct Document {
     text: String,
     language: Language,
     version: i32,
-    /// The fingerprint of every prose block in `text`.
+    config: Arc<Config>,
+    /// The verdict key of every prose block in `text`.
     paragraphs: HashSet<u64>,
 }
 
 impl Document {
-    fn new(text: String, language: Language, version: i32) -> Self {
-        let paragraphs = fingerprints(&text, language);
-        Self { text, language, version, paragraphs }
+    fn new(text: String, language: Language, version: i32, config: Arc<Config>) -> Self {
+        let mut document = Self { text, language, version, config, paragraphs: HashSet::new() };
+        document.index();
+        document
     }
 
     fn replace(&mut self, text: String, version: i32) {
-        self.paragraphs = fingerprints(&text, self.language);
         self.text = text;
         self.version = version;
+        self.index();
+    }
+
+    fn configure(&mut self, config: Arc<Config>) {
+        self.config = config;
+        self.index();
+    }
+
+    fn index(&mut self) {
+        let prose = text::prose(&self.text, self.language);
+        self.paragraphs = prose.blocks.into_iter().map(|block| self.key(block)).collect();
+    }
+
+    /// The verdict key of the block at `range`: its text and the questions asked about it.
+    fn key(&self, range: std::ops::Range<usize>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.config.questions_key().hash(&mut hasher);
+        self.text[range].hash(&mut hasher);
+        hasher.finish()
     }
 }
 
-fn fingerprints(text: &str, language: Language) -> HashSet<u64> {
-    let prose = text::prose(text, language);
-    prose.blocks.into_iter().map(|block| fingerprint(&text[block])).collect()
+struct Job {
+    key: u64,
+    paragraph: String,
+    questions: Arc<[Question]>,
 }
 
-type Job = (u64, String);
 type Judged = (u64, Result<Vec<Verdict>, JudgeError>);
 
 /// The paragraphs waiting for judgment. The server sends the worker one job at a time, so it
@@ -75,6 +98,7 @@ struct Queue {
 struct Server {
     connection: Connection,
     encoding: Encoding,
+    settings: Settings,
     documents: HashMap<Uri, Document>,
     verdicts: HashMap<u64, Vec<Verdict>>,
     /// Paragraphs that are waiting or in flight, so none is queued twice.
@@ -90,6 +114,11 @@ pub fn run(connection: Connection, endpoint: Result<Endpoint, String>) -> Result
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = Encoding::negotiate(&params);
     connection.initialize_finish(id, serde_json::to_value(initialize_result(encoding))?)?;
+    let (base, bad_options) =
+        match config::from_editor(params.initialization_options.clone(), &Config::default()) {
+            Ok(base) => (base, None),
+            Err(error) => (Config::default(), Some(error)),
+        };
     let (queue, done, disabled) = match endpoint {
         Ok(endpoint) => {
             let (worker, done) = spawn_judge(endpoint);
@@ -100,6 +129,7 @@ pub fn run(connection: Connection, endpoint: Result<Endpoint, String>) -> Result
     let mut server = Server {
         connection,
         encoding,
+        settings: Settings::new(base, workspace_roots(&params)),
         documents: HashMap::new(),
         verdicts: HashMap::new(),
         pending: HashSet::new(),
@@ -109,7 +139,32 @@ pub fn run(connection: Connection, endpoint: Result<Endpoint, String>) -> Result
     if let Some(reason) = disabled {
         server.log(MessageType::WARNING, &format!("plainly: {reason}"));
     }
+    if let Some(error) = bad_options {
+        server.log_config_error(&error, "the built-in settings");
+    }
     server.serve(&done)
+}
+
+/// The workspace folders, or the root URI when the client sends no folders.
+fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
+    // Clients that predate workspace folders send only `rootUri`.
+    #[allow(deprecated)]
+    let root = params.root_uri.as_ref();
+    match &params.workspace_folders {
+        Some(folders) if !folders.is_empty() => {
+            folders.iter().filter_map(|folder| file_path(&folder.uri)).collect()
+        }
+        _ => root.and_then(file_path).into_iter().collect(),
+    }
+}
+
+/// The local path of a `file:` URI.
+fn file_path(uri: &Uri) -> Option<PathBuf> {
+    if !uri.scheme().is_some_and(|scheme| scheme.as_str().eq_ignore_ascii_case("file")) {
+        return None;
+    }
+    let path = uri.path().as_estr().decode().into_string().ok()?;
+    Some(PathBuf::from(path.as_ref()))
 }
 
 fn initialize_result(encoding: Encoding) -> InitializeResult {
@@ -138,19 +193,14 @@ fn spawn_judge(endpoint: Endpoint) -> (Sender<Job>, Receiver<Judged>) {
     let (jobs, queue) = unbounded::<Job>();
     let (finished, done) = unbounded();
     thread::spawn(move || {
-        for (hash, paragraph) in queue {
-            if finished.send((hash, endpoint.judge(&paragraph))).is_err() {
+        for job in queue {
+            let result = endpoint.judge(&job.paragraph, &job.questions);
+            if finished.send((job.key, result)).is_err() {
                 break;
             }
         }
     });
     (jobs, done)
-}
-
-fn fingerprint(paragraph: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    paragraph.hash(&mut hasher);
-    hasher.finish()
 }
 
 impl Server {
@@ -213,7 +263,8 @@ impl Server {
                 };
                 let item = params.text_document;
                 let language = Language::from_id(&item.language_id);
-                let document = Document::new(item.text, language, item.version);
+                let config = self.settings_for(&item.uri);
+                let document = Document::new(item.text, language, item.version, config);
                 self.documents.insert(item.uri.clone(), document);
                 self.publish(&item.uri)?;
                 self.judge(&item.uri)?;
@@ -236,8 +287,14 @@ impl Server {
                 if let Some(params) =
                     self.params::<lsp_types::DidSaveTextDocumentParams>(notification)
                 {
+                    let uri = params.text_document.uri;
+                    let config = self.settings_for(&uri);
+                    if let Some(document) = self.documents.get_mut(&uri) {
+                        document.configure(config);
+                    }
                     self.prune();
-                    self.judge(&params.text_document.uri)?;
+                    self.publish(&uri)?;
+                    self.judge(&uri)?;
                 }
             }
             DidCloseTextDocument::METHOD => {
@@ -264,20 +321,38 @@ impl Server {
             .ok()
     }
 
+    /// The settings for the document at `uri`. A broken settings file is logged the first time
+    /// plainly reads it.
+    fn settings_for(&mut self, uri: &Uri) -> Arc<Config> {
+        let (config, error) = self.settings.for_document(file_path(uri).as_deref());
+        if let Some(error) = error {
+            self.log_config_error(&error, "the settings without this file");
+        }
+        config
+    }
+
+    fn log_config_error(&self, error: &config::ConfigError, fallback: &str) {
+        self.log(MessageType::ERROR, &format!("plainly: {error}. Using {fallback}."));
+    }
+
     /// Queues every paragraph of a document that has no verdict yet.
     fn judge(&mut self, uri: &Uri) -> Result<(), Error> {
         let (Some(queue), Some(document)) = (&mut self.queue, self.documents.get(uri)) else {
             return Ok(());
         };
+        let questions = document.config.questions();
+        if questions.is_empty() {
+            return Ok(());
+        }
         let prose = text::prose(&document.text, document.language);
         for block in prose.blocks {
-            if text::words(&prose.masked, block.clone()).len() < judge::MIN_WORDS {
+            if text::words(&prose.masked, block.clone()).len() < document.config.min_words {
                 continue;
             }
-            let paragraph = &document.text[block];
-            let hash = fingerprint(paragraph);
-            if !self.verdicts.contains_key(&hash) && self.pending.insert(hash) {
-                queue.waiting.push_back((hash, paragraph.to_string()));
+            let key = document.key(block.clone());
+            if !self.verdicts.contains_key(&key) && self.pending.insert(key) {
+                let paragraph = document.text[block].to_string();
+                queue.waiting.push_back(Job { key, paragraph, questions: Arc::clone(questions) });
             }
         }
         self.dispatch()
@@ -292,13 +367,13 @@ impl Server {
         if queue.busy {
             return Ok(());
         }
-        while let Some((hash, paragraph)) = queue.waiting.pop_front() {
-            if self.documents.values().any(|d| d.paragraphs.contains(&hash)) {
-                queue.worker.send((hash, paragraph))?;
+        while let Some(job) = queue.waiting.pop_front() {
+            if self.documents.values().any(|d| d.paragraphs.contains(&job.key)) {
+                queue.worker.send(job)?;
                 queue.busy = true;
                 break;
             }
-            self.pending.remove(&hash);
+            self.pending.remove(&job.key);
         }
         Ok(())
     }
@@ -316,8 +391,8 @@ impl Server {
             queue.busy = false;
             // The next request would fail the same way, so the rest wait for the next save.
             if result.as_ref().is_err_and(JudgeError::fails_every_request) {
-                for (hash, _) in queue.waiting.drain(..) {
-                    self.pending.remove(&hash);
+                for job in queue.waiting.drain(..) {
+                    self.pending.remove(&job.key);
                 }
             }
         }
@@ -357,23 +432,23 @@ impl Server {
     fn diagnostics(&self, document: &Document) -> Vec<Diagnostic> {
         let prose = text::prose(&document.text, document.language);
         let index = LineIndex::new(&document.text, self.encoding);
-        let mut diagnostics: Vec<Diagnostic> = rules::check(&document.text, &prose)
-            .into_iter()
-            .map(|f| diagnostic(index.range(f.range), f.severity, f.rule, f.message))
-            .collect();
+        let mut diagnostics: Vec<Diagnostic> =
+            rules::check(&document.text, &prose, &document.config)
+                .into_iter()
+                .map(|f| diagnostic(index.range(f.range), f.severity, f.rule, f.message))
+                .collect();
         for block in &prose.blocks {
-            let Some(verdicts) = self.verdicts.get(&fingerprint(&document.text[block.clone()]))
-            else {
+            let Some(verdicts) = self.verdicts.get(&document.key(block.clone())) else {
                 continue;
             };
             for verdict in verdicts {
-                if let Some(severity) = judge::severity(verdict.probability) {
+                if let Some(severity) = document.config.severity(verdict.probability) {
                     let percent = (verdict.probability * 100.0).round();
                     let message = format!("{} ({percent}% likely)", verdict.message);
                     diagnostics.push(diagnostic(
                         index.range(block.clone()),
                         severity,
-                        verdict.rule,
+                        &verdict.rule,
                         message,
                     ));
                 }
@@ -392,7 +467,7 @@ impl Server {
         };
         let index = LineIndex::new(&document.text, self.encoding);
         let prose = text::prose(&document.text, document.language);
-        rules::check(&document.text, &prose)
+        rules::check(&document.text, &prose, &document.config)
             .into_iter()
             .filter(|finding| overlaps(index.range(finding.range.clone()), params.range))
             .filter_map(|finding| {
@@ -454,13 +529,16 @@ fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::judge::Key;
-    use crate::testing::{STUB_MODEL, answering, refusing, serve, serve_once, stub_client};
+    use crate::judge::{Key, builtin_questions};
+    use crate::testing::{
+        STUB_MODEL, answering, answering_for, refusing, serve, serve_once, stub_client,
+    };
     use lsp_types::{
         ClientCapabilities, DidOpenTextDocumentParams, GeneralClientCapabilities,
-        PositionEncodingKind, TextDocumentIdentifier, TextDocumentItem,
+        PositionEncodingKind, TextDocumentIdentifier, TextDocumentItem, WorkspaceFolder,
     };
     use serde_json::{Value, json};
+    use std::path::Path;
     use std::time::Duration;
 
     const OFF: &str = "judgment rules are off for this test";
@@ -473,6 +551,12 @@ mod tests {
 
     impl Client {
         fn start(endpoint: Result<Endpoint, String>) -> Self {
+            Self::start_with(endpoint, InitializeParams::default())
+        }
+
+        /// Starts a server and initializes it with `params`, which may set initialization
+        /// options and workspace roots.
+        fn start_with(endpoint: Result<Endpoint, String>, params: InitializeParams) -> Self {
             let (server, connection) = Connection::memory();
             let server = thread::spawn(move || run(server, endpoint));
             let mut client = Self { connection, server, next_id: 0 };
@@ -483,7 +567,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let params = InitializeParams { capabilities, ..Default::default() };
+            let params = InitializeParams { capabilities, ..params };
             let result = client.request("initialize", params);
             assert_eq!(result["capabilities"]["positionEncoding"], "utf-8");
             client.notify("initialized", json!({}));
@@ -525,8 +609,11 @@ mod tests {
         }
 
         fn open(&self, text: &str) {
-            let uri: Uri = "file:///draft.md".parse().unwrap();
-            let item = TextDocumentItem::new(uri, "markdown".into(), 1, text.into());
+            self.open_at(&"file:///draft.md".parse().unwrap(), text);
+        }
+
+        fn open_at(&self, uri: &Uri, text: &str) {
+            let item = TextDocumentItem::new(uri.clone(), "markdown".into(), 1, text.into());
             self.notify(
                 DidOpenTextDocument::METHOD,
                 DidOpenTextDocumentParams { text_document: item },
@@ -543,6 +630,181 @@ mod tests {
     fn codes(published: &Value) -> Vec<String> {
         let diagnostics = published["diagnostics"].as_array().unwrap();
         diagnostics.iter().map(|d| d["code"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// An empty directory for one test.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("plainly-server-{name}-{}", std::process::id()));
+        // A directory left by an earlier, failed run may or may not exist.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn uri_of(path: &Path) -> Uri {
+        format!("file://{}", path.display()).parse().unwrap()
+    }
+
+    fn with_options(options: Value) -> InitializeParams {
+        InitializeParams { initialization_options: Some(options), ..Default::default() }
+    }
+
+    fn save(client: &Client, uri: &Uri) {
+        let saved = json!({ "textDocument": { "uri": uri } });
+        client.notify(DidSaveTextDocument::METHOD, saved);
+    }
+
+    const DATE_AND_FILLER: &str = "Ship on 10-09. It is really fast today.";
+
+    #[test]
+    fn test_editor_settings_disable_a_rule() {
+        let options = with_options(json!({ "disable": ["filler-word"] }));
+        let client = Client::start_with(Err(OFF.into()), options);
+        client.open(DATE_AND_FILLER);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["numeric-date"]);
+        client.stop();
+    }
+
+    #[test]
+    fn test_bad_editor_settings_are_logged_and_the_defaults_apply() {
+        let options = with_options(json!({ "hint_at": 2 }));
+        let client = Client::start_with(Err(OFF.into()), options);
+        client.next(LogMessage::METHOD);
+        let log = client.next(LogMessage::METHOD);
+        let message = log["message"].as_str().unwrap();
+        assert!(message.starts_with("plainly: initializationOptions: `hint_at`: "), "{message}");
+        assert!(message.ends_with("Using the built-in settings."), "{message}");
+        client.open(DATE_AND_FILLER);
+        let published = client.next(PublishDiagnostics::METHOD);
+        assert_eq!(codes(&published), ["numeric-date", "filler-word"]);
+        client.stop();
+    }
+
+    #[test]
+    fn test_a_project_file_overrides_the_editor_field_by_field() {
+        let dir = temp_dir("precedence");
+        let settings = "max_sentence_words = 3\ndisable = [\"numeric-date\"]\n";
+        std::fs::write(dir.join(config::FILE_NAME), settings).unwrap();
+        let options = json!({ "max_sentence_words": 100, "disable": ["filler-word"] });
+        let client = Client::start_with(Err(OFF.into()), with_options(options));
+        client.open_at(&uri_of(&dir.join("notes.md")), DATE_AND_FILLER);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["long-sentence"]);
+        client.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_broken_project_file_is_logged_once_and_the_editor_settings_still_apply() {
+        let dir = temp_dir("broken");
+        let file = dir.join(config::FILE_NAME);
+        std::fs::write(&file, "min_words = 3\nmax_words = 1\n").unwrap();
+        let options = with_options(json!({ "disable": ["filler-word"] }));
+        let client = Client::start_with(Err(OFF.into()), options);
+        client.next(LogMessage::METHOD);
+        let uri = uri_of(&dir.join("notes.md"));
+        client.open_at(&uri, DATE_AND_FILLER);
+        let log = client.next(LogMessage::METHOD);
+        let expected = format!("plainly: {}:2: `max_words`: unknown field", file.display());
+        assert!(log["message"].as_str().unwrap().starts_with(&expected), "{log}");
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["numeric-date"]);
+        save(&client, &uri);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["numeric-date"]);
+        assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
+        client.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_a_save_reads_a_changed_project_file() {
+        let dir = temp_dir("reload");
+        let file = dir.join(config::FILE_NAME);
+        std::fs::write(&file, "disable = [\"filler-word\"]\n").unwrap();
+        let client = Client::start(Err(OFF.into()));
+        let uri = uri_of(&dir.join("notes.md"));
+        client.open_at(&uri, DATE_AND_FILLER);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["numeric-date"]);
+        std::fs::write(&file, "").unwrap();
+        save(&client, &uri);
+        let published = client.next(PublishDiagnostics::METHOD);
+        assert_eq!(codes(&published), ["numeric-date", "filler-word"]);
+        client.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_without_a_file_near_the_document_the_workspace_file_applies() {
+        let workspace = temp_dir("workspace");
+        std::fs::write(workspace.join(config::FILE_NAME), "disable = [\"filler-word\"]\n").unwrap();
+        let elsewhere = temp_dir("elsewhere");
+        let folders = vec![WorkspaceFolder { uri: uri_of(&workspace), name: "w".into() }];
+        #[allow(deprecated)]
+        let by_root_uri =
+            InitializeParams { root_uri: Some(uri_of(&workspace)), ..Default::default() };
+        let by_folders =
+            InitializeParams { workspace_folders: Some(folders), ..Default::default() };
+        for params in [by_folders, by_root_uri] {
+            let client = Client::start_with(Err(OFF.into()), params);
+            client.open_at(&uri_of(&elsewhere.join("COMMIT_EDITMSG")), DATE_AND_FILLER);
+            assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["numeric-date"]);
+            client.stop();
+        }
+        std::fs::remove_dir_all(workspace).unwrap();
+        std::fs::remove_dir_all(elsewhere).unwrap();
+    }
+
+    const JARGON: &str = "[[question]]\nrule = \"jargon\"\nmessage = \"Define it.\"\n\
+                          instructions = \"Any jargon?\"\nclear = \"No.\"\nviolation = \"Yes.\"\n";
+
+    #[test]
+    fn test_a_request_asks_only_the_enabled_questions() {
+        let dir = temp_dir("questions");
+        let settings = format!("disable = [\"hedging\"]\n{JARGON}");
+        std::fs::write(dir.join(config::FILE_NAME), settings).unwrap();
+        let asked: Vec<String> =
+            ["passive-voice", "one-idea", "mechanism-first", "jargon"].map(String::from).into();
+        let (base, stub) = serve_once(200, answering_for(0.9, &asked));
+        let client = Client::start(Ok(stub_client(&base, "key")));
+        client.open_at(&uri_of(&dir.join("notes.md")), "The release was delayed by the team.");
+        client.next(PublishDiagnostics::METHOD);
+        let published = client.next(PublishDiagnostics::METHOD);
+        let (_, sent) = stub.join().unwrap();
+        let mut sent_rules: Vec<&String> = sent["questions"].as_object().unwrap().keys().collect();
+        sent_rules.sort();
+        let mut expected: Vec<&String> = asked.iter().collect();
+        expected.sort();
+        assert_eq!(sent_rules, expected);
+        assert_eq!(codes(&published), asked);
+        client.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_the_same_paragraph_under_other_questions_is_judged_again() {
+        let narrow = temp_dir("narrow");
+        std::fs::write(narrow.join(config::FILE_NAME), "disable = [\"hedging\"]\n").unwrap();
+        let wide = temp_dir("wide");
+        let fewer: Vec<String> =
+            ["passive-voice", "one-idea", "mechanism-first"].map(String::from).into();
+        let (base, stub) = serve(vec![(200, answering_for(0.9, &fewer)), (200, answering(0.9))]);
+        let client = Client::start(Ok(stub_client(&base, "key")));
+        let text = "The release was delayed by the team.";
+        client.open_at(&uri_of(&narrow.join("a.md")), text);
+        client.next(PublishDiagnostics::METHOD);
+        client.next(PublishDiagnostics::METHOD);
+        let wide_uri = uri_of(&wide.join("b.md"));
+        client.open_at(&wide_uri, text);
+        loop {
+            let published = client.next(PublishDiagnostics::METHOD);
+            if published["uri"] == json!(wide_uri) && codes(&published).contains(&"hedging".into())
+            {
+                break;
+            }
+        }
+        assert_eq!(stub.join().unwrap().len(), 2);
+        client.stop();
+        std::fs::remove_dir_all(narrow).unwrap();
+        std::fs::remove_dir_all(wide).unwrap();
     }
 
     #[test]
@@ -625,7 +887,7 @@ mod tests {
         let published = client.next(PublishDiagnostics::METHOD);
         let (_, sent) = stub.join().unwrap();
         assert_eq!(sent["state"], text);
-        let rules: Vec<&str> = judge::QUESTIONS.iter().map(|q| q.rule).collect();
+        let rules: Vec<String> = builtin_questions().into_iter().map(|q| q.rule).collect();
         assert_eq!(codes(&published), rules);
         let end = LineIndex::new(text, Encoding::Utf8).position(text.len());
         assert_eq!(published["diagnostics"][0]["range"]["end"], serde_json::to_value(end).unwrap());
@@ -652,8 +914,9 @@ mod tests {
         client.next(PublishDiagnostics::METHOD);
         stub.join().unwrap();
         // The stub no longer listens, so a second request would fail and log an error.
-        let saved = json!({ "textDocument": { "uri": "file:///draft.md" } });
-        client.notify(DidSaveTextDocument::METHOD, saved);
+        save(&client, &"file:///draft.md".parse().unwrap());
+        let published = client.next(PublishDiagnostics::METHOD);
+        assert_eq!(codes(&published).len(), builtin_questions().len());
         assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
         client.stop();
     }
@@ -696,7 +959,10 @@ mod tests {
         let text = "The release was delayed by the team.";
         client.open(text);
         client.next(PublishDiagnostics::METHOD);
-        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)).len(), judge::QUESTIONS.len());
+        assert_eq!(
+            codes(&client.next(PublishDiagnostics::METHOD)).len(),
+            builtin_questions().len()
+        );
         stub.join().unwrap();
         let closed = json!({ "textDocument": { "uri": "file:///draft.md" } });
         client.notify(DidCloseTextDocument::METHOD, closed);

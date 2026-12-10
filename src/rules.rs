@@ -4,23 +4,8 @@ use std::ops::Range;
 
 use lsp_types::DiagnosticSeverity;
 
+use crate::config::Config;
 use crate::text::{self, Prose};
-
-/// ASD-STE100 caps a procedural sentence at 20 words and a descriptive one at 25.
-pub const MAX_SENTENCE_WORDS: usize = 25;
-
-const FILLERS: [&str; 10] = [
-    "actually",
-    "basically",
-    "clearly",
-    "essentially",
-    "literally",
-    "obviously",
-    "quite",
-    "really",
-    "simply",
-    "very",
-];
 
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -45,27 +30,30 @@ pub struct Fix {
     pub preferred: bool,
 }
 
-/// Runs every code rule over `prose`, the prose of `source`.
-pub fn check(source: &str, prose: &Prose) -> Vec<Finding> {
+/// Runs every enabled code rule over `prose`, the prose of `source`.
+pub fn check(source: &str, prose: &Prose, config: &Config) -> Vec<Finding> {
     let mut findings = Vec::new();
     for block in &prose.blocks {
         for sentence in text::sentences(&prose.masked, block.clone()) {
-            findings.extend(long_sentence(prose, sentence.clone()));
+            findings.extend(long_sentence(prose, sentence.clone(), config.max_sentence_words));
             for word in text::words(&prose.masked, sentence.clone()) {
                 findings.extend(numeric_date(prose, word.clone()));
-                findings.extend(filler(source, prose, sentence.start, word));
+                if config.is_filler(&prose.masked[word.clone()]) {
+                    findings.push(filler(source, prose, sentence.start, word));
+                }
             }
         }
     }
+    findings.retain(|finding| config.enabled(finding.rule));
     findings
 }
 
-fn long_sentence(prose: &Prose, sentence: Range<usize>) -> Option<Finding> {
+fn long_sentence(prose: &Prose, sentence: Range<usize>, max: usize) -> Option<Finding> {
     let count = text::words(&prose.masked, sentence.clone()).len();
-    (count > MAX_SENTENCE_WORDS).then(|| Finding {
+    (count > max).then(|| Finding {
         range: sentence,
         rule: "long-sentence",
-        message: format!("Sentence has {count} words. Split it to {MAX_SENTENCE_WORDS} or fewer."),
+        message: format!("Sentence has {count} words. Split it to {max} or fewer."),
         severity: DiagnosticSeverity::WARNING,
         fix: None,
     })
@@ -121,13 +109,10 @@ fn month_name_date(token: &str) -> Option<(String, bool)> {
     })
 }
 
-fn filler(source: &str, prose: &Prose, sentence: usize, word: Range<usize>) -> Option<Finding> {
+fn filler(source: &str, prose: &Prose, sentence: usize, word: Range<usize>) -> Finding {
     let text = &prose.masked[word.clone()];
-    if !FILLERS.contains(&text.to_lowercase().as_str()) {
-        return None;
-    }
     let (range, replacement) = deletion(source, &prose.masked, sentence, word.clone());
-    Some(Finding {
+    Finding {
         range: word,
         rule: "filler-word",
         message: format!("Cut \"{text}\": it adds no meaning."),
@@ -138,7 +123,7 @@ fn filler(source: &str, prose: &Prose, sentence: usize, word: Range<usize>) -> O
             text: replacement,
             preferred: true,
         }),
-    })
+    }
 }
 
 /// The edit that deletes `word` and leaves its sentence well formed: one space between its
@@ -178,7 +163,7 @@ mod tests {
     use crate::text::{Language, prose};
 
     fn findings(text: &str) -> Vec<Finding> {
-        check(text, &prose(text, Language::Markdown))
+        check(text, &prose(text, Language::Markdown), &Config::default())
     }
 
     /// The text after applying the fix of the first finding.
@@ -195,8 +180,8 @@ mod tests {
 
     #[test]
     fn test_a_sentence_over_the_limit_is_flagged_and_one_at_the_limit_is_not() {
-        let at_limit = format!("{}.", vec!["word"; MAX_SENTENCE_WORDS].join(" "));
-        let over = format!("{}.", vec!["word"; MAX_SENTENCE_WORDS + 1].join(" "));
+        let at_limit = format!("{}.", vec!["word"; Config::default().max_sentence_words].join(" "));
+        let over = format!("{}.", vec!["word"; Config::default().max_sentence_words + 1].join(" "));
         assert_eq!(rules(&at_limit), Vec::<&str>::new());
         let found = findings(&over);
         assert_eq!(found.len(), 1);
@@ -206,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_code_spans_count_as_one_word_toward_sentence_length() {
-        let words = vec!["word"; MAX_SENTENCE_WORDS - 1].join(" ");
+        let words = vec!["word"; Config::default().max_sentence_words - 1].join(" ");
         assert_eq!(rules(&format!("{words} `a b c d e f`.")), Vec::<&str>::new());
     }
 
@@ -276,6 +261,28 @@ mod tests {
         assert_eq!(fixed("Really, `cargo` works."), "`cargo` works.");
         assert_eq!(fixed("Really, https://a.b works."), "https://a.b works.");
         assert_eq!(fixed("It is really, `cargo`."), "It is `cargo`.");
+    }
+
+    fn rules_with(text: &str, settings: &str) -> Vec<&'static str> {
+        let config = crate::config::from_toml(settings);
+        check(text, &prose(text, Language::Markdown), &config).iter().map(|f| f.rule).collect()
+    }
+
+    #[test]
+    fn test_a_disabled_code_rule_reports_nothing() {
+        let text = "Ship on 2026-10-09. It is really fast.";
+        assert_eq!(rules_with(text, "disable = [\"numeric-date\"]\n"), ["filler-word"]);
+        assert_eq!(rules_with(text, "disable = [\"filler-word\"]\n"), ["numeric-date"]);
+    }
+
+    #[test]
+    fn test_the_filler_list_and_the_sentence_limit_come_from_the_settings() {
+        let settings = "fillers = [\"Just\"]\nmax_sentence_words = 3\n";
+        let text = "It is just really fast.";
+        assert_eq!(rules_with(text, settings), ["long-sentence", "filler-word"]);
+        let found =
+            check(text, &prose(text, Language::Markdown), &crate::config::from_toml(settings));
+        assert_eq!(&text[found[1].range.clone()], "just");
     }
 
     #[test]

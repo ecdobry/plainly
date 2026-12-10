@@ -7,7 +7,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::judge::{Endpoint, Key, QUESTIONS};
+use crate::judge::{Endpoint, Key, builtin_questions};
 
 /// The model name every stub client sends.
 pub const STUB_MODEL: &str = "stub-model";
@@ -56,16 +56,22 @@ fn answer(listener: &TcpListener, status: u16, body: &str) -> (String, Value) {
     (head, serde_json::from_slice(&sent).unwrap())
 }
 
-/// A System One reply that gives every question the same violation probability.
+/// A System One reply that gives every built-in question the same violation probability.
 pub fn answering(probability: f64) -> String {
-    let answers: serde_json::Map<String, Value> = QUESTIONS
+    let rules: Vec<String> = builtin_questions().into_iter().map(|q| q.rule).collect();
+    answering_for(probability, &rules)
+}
+
+/// A System One reply that gives each of `rules` the same violation probability.
+pub fn answering_for(probability: f64, rules: &[String]) -> String {
+    let answers: serde_json::Map<String, Value> = rules
         .iter()
-        .map(|q| {
+        .map(|rule| {
             let choice = if probability >= 0.5 { "violation" } else { "clear" };
             let probabilities = json!({ "violation": probability, "clear": 1.0 - probability });
             let answer =
                 json!({ "type": "choice", "choice": choice, "probabilities": probabilities });
-            (q.rule.to_string(), answer)
+            (rule.clone(), answer)
         })
         .collect();
     json!({ "answers": answers, "usage": { "input_tokens": 40, "output_tokens": 4 } }).to_string()

@@ -8,7 +8,6 @@ use std::fmt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use lsp_types::DiagnosticSeverity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,68 +17,70 @@ const VIOLATION: &str = "violation";
 /// Enough of a failed key command's stderr to name the problem, and no more.
 const REASON_CHARS: usize = 200;
 
-/// A paragraph needs this many words before it is worth a request.
-pub const MIN_WORDS: usize = 4;
-const WARNING_AT: f64 = 0.8;
-const HINT_AT: f64 = 0.5;
-
 /// One judgment rule, asked as a choice between `clear` and `violation`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Question {
-    pub rule: &'static str,
-    pub message: &'static str,
-    instructions: &'static str,
-    clear: &'static str,
-    violation: &'static str,
+    pub rule: String,
+    pub message: String,
+    pub instructions: String,
+    pub clear: String,
+    pub violation: String,
 }
 
-pub const QUESTIONS: [Question; 4] = [
-    Question {
-        rule: "passive-voice",
-        message: "Passive voice hides who acts. Name the actor.",
-        instructions: "Does this paragraph use passive voice where active voice would name who acts?",
-        clear: "Every clause names its actor in active voice, or passive is the only natural phrasing.",
-        violation: "At least one clause uses passive voice and hides or delays who acts.",
-    },
-    Question {
-        rule: "one-idea",
-        message: "A sentence carries more than one idea. Split it.",
-        instructions: "Does each sentence in this paragraph carry exactly one idea?",
-        clear: "Each sentence makes one point.",
-        violation: "At least one sentence joins two or more separate points.",
-    },
-    Question {
-        rule: "mechanism-first",
-        message: "A consequence comes before its mechanism. State the cause first.",
-        instructions: "Does each sentence state the mechanism before the consequence it causes?",
-        clear: "Causes come before effects, or the paragraph states no cause and effect.",
-        violation: "A sentence states an effect first and explains its cause after.",
-    },
-    Question {
-        rule: "hedging",
-        message: "Hedging adds words but no information. Cut it.",
-        instructions: "Does this paragraph hedge with qualifiers that change nothing for the reader?",
-        clear: "Every qualifier changes what the reader should believe or do.",
-        violation: "The paragraph has hedges or boilerplate caveats that the reader can ignore.",
-    },
+/// The judgment rules plainly asks when no configuration replaces them.
+pub fn builtin_questions() -> Vec<Question> {
+    BUILTIN_QUESTIONS
+        .iter()
+        .map(|&(rule, message, instructions, clear, violation)| Question {
+            rule: rule.into(),
+            message: message.into(),
+            instructions: instructions.into(),
+            clear: clear.into(),
+            violation: violation.into(),
+        })
+        .collect()
+}
+
+/// Each entry is a rule id, its message, its instructions, and its `clear` and `violation`
+/// criteria.
+const BUILTIN_QUESTIONS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "passive-voice",
+        "Passive voice hides who acts. Name the actor.",
+        "Does this paragraph use passive voice where active voice would name who acts?",
+        "Every clause names its actor in active voice, or passive is the only natural phrasing.",
+        "At least one clause uses passive voice and hides or delays who acts.",
+    ),
+    (
+        "one-idea",
+        "A sentence carries more than one idea. Split it.",
+        "Does each sentence in this paragraph carry exactly one idea?",
+        "Each sentence makes one point.",
+        "At least one sentence joins two or more separate points.",
+    ),
+    (
+        "mechanism-first",
+        "A consequence comes before its mechanism. State the cause first.",
+        "Does each sentence state the mechanism before the consequence it causes?",
+        "Causes come before effects, or the paragraph states no cause and effect.",
+        "A sentence states an effect first and explains its cause after.",
+    ),
+    (
+        "hedging",
+        "Hedging adds words but no information. Cut it.",
+        "Does this paragraph hedge with qualifiers that change nothing for the reader?",
+        "Every qualifier changes what the reader should believe or do.",
+        "The paragraph has hedges or boilerplate caveats that the reader can ignore.",
+    ),
 ];
 
 /// How likely one paragraph breaks one rule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verdict {
-    pub rule: &'static str,
-    pub message: &'static str,
+    pub rule: String,
+    pub message: String,
     pub probability: f64,
-}
-
-/// The diagnostic severity for a violation probability, or `None` below the hint threshold.
-pub fn severity(probability: f64) -> Option<DiagnosticSeverity> {
-    if probability >= WARNING_AT {
-        Some(DiagnosticSeverity::WARNING)
-    } else if probability >= HINT_AT {
-        Some(DiagnosticSeverity::HINT)
-    } else {
-        None
-    }
 }
 
 /// Why a request to the decisions endpoint failed. No variant holds request or response text, because both
@@ -90,7 +91,7 @@ pub enum JudgeError {
     Transport(String),
     Status(u16),
     Unreadable,
-    Undecided(&'static str),
+    Undecided(String),
 }
 
 impl JudgeError {
@@ -241,21 +242,25 @@ impl Endpoint {
         Self { agent, url, model, key }
     }
 
-    /// Asks every question in [`QUESTIONS`] about one paragraph.
-    pub fn judge(&self, paragraph: &str) -> Result<Vec<Verdict>, JudgeError> {
+    /// Asks every one of `questions` about one paragraph.
+    pub fn judge(
+        &self,
+        paragraph: &str,
+        questions: &[Question],
+    ) -> Result<Vec<Verdict>, JudgeError> {
         let token = self.key.token()?;
         let mut response = self
             .agent
             .post(&self.url)
             .header("Authorization", format!("Bearer {token}"))
-            .send_json(request(&self.model, paragraph))
+            .send_json(request(&self.model, paragraph, questions))
             .map_err(|e| JudgeError::Transport(transport_kind(&e)))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(JudgeError::Status(status));
         }
         let reply: Reply = response.body_mut().read_json().map_err(|_| JudgeError::Unreadable)?;
-        verdicts(&reply)
+        verdicts(&reply, questions)
     }
 }
 
@@ -291,30 +296,31 @@ fn transport_kind(error: &ureq::Error) -> String {
     }
 }
 
-fn request(model: &str, paragraph: &str) -> Value {
-    let questions: serde_json::Map<String, Value> = QUESTIONS
+fn request(model: &str, paragraph: &str, questions: &[Question]) -> Value {
+    let questions: serde_json::Map<String, Value> = questions
         .iter()
         .map(|q| {
             let criteria = json!({ CLEAR: q.clear, VIOLATION: q.violation });
             let question =
                 json!({ "type": "choice", "instructions": q.instructions, "criteria": criteria });
-            (q.rule.to_string(), question)
+            (q.rule.clone(), question)
         })
         .collect();
     json!({ "model": model, "state": paragraph, "questions": questions })
 }
 
-fn verdicts(reply: &Reply) -> Result<Vec<Verdict>, JudgeError> {
-    QUESTIONS
+fn verdicts(reply: &Reply, questions: &[Question]) -> Result<Vec<Verdict>, JudgeError> {
+    questions
         .iter()
         .map(|q| {
-            let answer = reply.answers.get(q.rule).ok_or(JudgeError::Undecided(q.rule))?;
+            let undecided = || JudgeError::Undecided(q.rule.clone());
+            let answer = reply.answers.get(&q.rule).ok_or_else(undecided)?;
             if answer.choice != CLEAR && answer.choice != VIOLATION {
-                return Err(JudgeError::Undecided(q.rule));
+                return Err(undecided());
             }
             let chosen = if answer.choice == VIOLATION { 1.0 } else { 0.0 };
             let probability = answer.probabilities.get(VIOLATION).copied().unwrap_or(chosen);
-            Ok(Verdict { rule: q.rule, message: q.message, probability })
+            Ok(Verdict { rule: q.rule.clone(), message: q.message.clone(), probability })
         })
         .collect()
 }
@@ -327,7 +333,8 @@ mod tests {
     #[test]
     fn test_a_judgment_posts_every_question_and_reads_the_violation_probability() {
         let (base, server) = serve_once(200, answering(0.9));
-        let verdicts = stub_client(&base, "key").judge("It was decided.").unwrap();
+        let verdicts =
+            stub_client(&base, "key").judge("It was decided.", &builtin_questions()).unwrap();
         let (head, sent) = server.join().unwrap();
 
         assert!(head.starts_with("POST /decisions/v1/systemone HTTP/1.1\r\n"));
@@ -335,8 +342,8 @@ mod tests {
         assert_eq!(sent["model"], STUB_MODEL);
         assert_eq!(sent["state"], "It was decided.");
         assert_eq!(sent["questions"]["passive-voice"]["type"], "choice");
-        assert_eq!(sent["questions"].as_object().unwrap().len(), QUESTIONS.len());
-        assert_eq!(verdicts.len(), QUESTIONS.len());
+        assert_eq!(sent["questions"].as_object().unwrap().len(), builtin_questions().len());
+        assert_eq!(verdicts.len(), builtin_questions().len());
         assert!(verdicts.iter().all(|v| (v.probability - 0.9).abs() < f64::EPSILON));
     }
 
@@ -344,7 +351,9 @@ mod tests {
     fn test_the_decisions_url_is_used_as_given() {
         let (base, server) = serve_once(200, answering(0.1));
         let url = format!("{base}/gateway/decisions/decide");
-        Endpoint::new(url, STUB_MODEL.into(), Key::Fixed("key".into())).judge("Text.").unwrap();
+        Endpoint::new(url, STUB_MODEL.into(), Key::Fixed("key".into()))
+            .judge("Text.", &builtin_questions())
+            .unwrap();
         assert!(server.join().unwrap().0.starts_with("POST /gateway/decisions/decide HTTP/1.1"));
     }
 
@@ -352,7 +361,9 @@ mod tests {
     fn test_a_key_command_runs_for_each_request_and_its_output_is_the_token() {
         let (base, server) = serve_once(200, answering(0.1));
         let key = Key::Command("printf ' fresh-token\\n'".into());
-        Endpoint::new(format!("{base}/d"), STUB_MODEL.into(), key).judge("Text.").unwrap();
+        Endpoint::new(format!("{base}/d"), STUB_MODEL.into(), key)
+            .judge("Text.", &builtin_questions())
+            .unwrap();
         let head = server.join().unwrap().0.to_lowercase();
         assert!(head.contains("authorization: bearer fresh-token\r\n"), "{head}");
     }
@@ -360,7 +371,9 @@ mod tests {
     #[test]
     fn test_a_failing_key_command_stops_the_request_and_reports_its_stderr() {
         let key = Key::Command("echo; echo 'not signed in; run login' >&2; exit 3".into());
-        let error = Endpoint::new(refusing(), STUB_MODEL.into(), key).judge("Text.").unwrap_err();
+        let error = Endpoint::new(refusing(), STUB_MODEL.into(), key)
+            .judge("Text.", &builtin_questions())
+            .unwrap_err();
         let expected = "exited with status 3: not signed in; run login";
         assert_eq!(error, JudgeError::KeyCommand(expected.into()));
         assert!(error.to_string().contains("run it in a shell"));
@@ -369,7 +382,8 @@ mod tests {
     #[test]
     fn test_a_key_command_that_prints_nothing_fails() {
         let key = Key::Command("true".into());
-        let error = Endpoint::new(refusing(), STUB_MODEL.into(), key).judge("Text.");
+        let error =
+            Endpoint::new(refusing(), STUB_MODEL.into(), key).judge("Text.", &builtin_questions());
         assert_eq!(error, Err(JudgeError::KeyCommand("printed no token: no message".into())));
     }
 
@@ -445,7 +459,7 @@ mod tests {
         let (base, server) = serve_once(200, answering(0.1));
         let endpoint =
             Endpoint::new(format!("{base}/d"), "decider-7".into(), Key::Fixed("k".into()));
-        endpoint.judge("Text.").unwrap();
+        endpoint.judge("Text.", &builtin_questions()).unwrap();
         assert_eq!(server.join().unwrap().1["model"], "decider-7");
     }
 
@@ -453,7 +467,7 @@ mod tests {
     fn test_an_error_status_is_reported_without_the_body() {
         let marker = "PARAGRAPH-TEXT-MARKER";
         let (base, server) = serve_once(401, json!({ "error": { "message": marker } }).to_string());
-        let error = stub_client(&base, "bad").judge(marker).unwrap_err();
+        let error = stub_client(&base, "bad").judge(marker, &builtin_questions()).unwrap_err();
         server.join().unwrap();
         assert_eq!(error, JudgeError::Status(401));
         assert!(!error.to_string().contains(marker));
@@ -463,36 +477,43 @@ mod tests {
     #[test]
     fn test_a_reply_that_is_not_json_is_unreadable() {
         let (base, server) = serve_once(200, "not json".into());
-        assert_eq!(stub_client(&base, "key").judge("Text."), Err(JudgeError::Unreadable));
+        assert_eq!(
+            stub_client(&base, "key").judge("Text.", &builtin_questions()),
+            Err(JudgeError::Unreadable)
+        );
         server.join().unwrap();
     }
 
     #[test]
     fn test_a_missing_answer_or_unknown_choice_is_undecided() {
         let missing = Reply { answers: HashMap::new() };
-        assert_eq!(verdicts(&missing), Err(JudgeError::Undecided("passive-voice")));
+        let undecided = Err(JudgeError::Undecided("passive-voice".into()));
+        assert_eq!(verdicts(&missing, &builtin_questions()), undecided);
         let reply: Reply = serde_json::from_value(json!({ "answers": {
             "passive-voice": { "choice": "maybe" }
         }}))
         .unwrap();
-        assert_eq!(verdicts(&reply), Err(JudgeError::Undecided("passive-voice")));
+        assert_eq!(verdicts(&reply, &builtin_questions()), undecided);
     }
 
     #[test]
     fn test_without_probabilities_the_choice_sets_the_probability() {
-        let answers: serde_json::Map<String, Value> = QUESTIONS
-            .iter()
-            .map(|q| (q.rule.to_string(), json!({ "choice": VIOLATION })))
-            .collect();
+        let questions = builtin_questions();
+        let answers: serde_json::Map<String, Value> =
+            questions.iter().map(|q| (q.rule.clone(), json!({ "choice": VIOLATION }))).collect();
         let reply: Reply = serde_json::from_value(json!({ "answers": answers })).unwrap();
         assert!(
-            verdicts(&reply).unwrap().iter().all(|v| (v.probability - 1.0).abs() < f64::EPSILON)
+            verdicts(&reply, &questions)
+                .unwrap()
+                .iter()
+                .all(|v| (v.probability - 1.0).abs() < f64::EPSILON)
         );
     }
 
     #[test]
     fn test_a_refused_connection_is_a_transport_error() {
-        let error = stub_client(&refusing(), "key").judge("Text.").unwrap_err();
+        let error =
+            stub_client(&refusing(), "key").judge("Text.", &builtin_questions()).unwrap_err();
         assert!(matches!(error, JudgeError::Transport(_)), "{error:?}");
     }
 
@@ -506,16 +527,8 @@ mod tests {
             JudgeError::Status(429),
         ];
         assert!(shared.iter().all(JudgeError::fails_every_request));
-        let own = [JudgeError::Status(500), JudgeError::Unreadable, JudgeError::Undecided("x")];
+        let own =
+            [JudgeError::Status(500), JudgeError::Unreadable, JudgeError::Undecided("x".into())];
         assert!(!own.iter().any(JudgeError::fails_every_request));
-    }
-
-    #[test]
-    fn test_severity_follows_the_thresholds() {
-        assert_eq!(severity(0.95), Some(DiagnosticSeverity::WARNING));
-        assert_eq!(severity(WARNING_AT), Some(DiagnosticSeverity::WARNING));
-        assert_eq!(severity(0.6), Some(DiagnosticSeverity::HINT));
-        assert_eq!(severity(HINT_AT), Some(DiagnosticSeverity::HINT));
-        assert_eq!(severity(0.49), None);
     }
 }

@@ -1,6 +1,7 @@
 //! plainly: a language server that checks prose against plain-language rules. Code checks the
 //! mechanical rules; a System One decision model judges the rest.
 
+mod config;
 mod judge;
 mod position;
 mod rules;
