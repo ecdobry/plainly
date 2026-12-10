@@ -68,7 +68,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offsets_map_to_lines_and_columns() {
+    fn test_offsets_map_to_lines_and_columns() {
         let index = LineIndex::new("ab\ncd\n", Encoding::Utf8);
         assert_eq!(index.position(0), Position::new(0, 0));
         assert_eq!(index.position(2), Position::new(0, 2));
@@ -77,7 +77,7 @@ mod tests {
     }
 
     #[test]
-    fn columns_count_in_the_negotiated_encoding() {
+    fn test_columns_count_in_the_negotiated_encoding() {
         let text = "é😀x";
         let at_x = text.find('x').unwrap();
         assert_eq!(LineIndex::new(text, Encoding::Utf8).position(at_x), Position::new(0, 6));
@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn utf8_is_chosen_only_when_offered() {
+    fn test_utf8_is_chosen_only_when_offered() {
         let mut params = InitializeParams::default();
         assert_eq!(Encoding::negotiate(&params), Encoding::Utf16);
         params.capabilities.general = Some(lsp_types::GeneralClientCapabilities {

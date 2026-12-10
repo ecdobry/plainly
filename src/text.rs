@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_lines_and_list_items_separate_blocks() {
+    fn test_blank_lines_and_list_items_separate_blocks() {
         let text = "One line\nstill one.\n\n- First item.\n- Second item.\n";
         assert_eq!(
             block_texts(text, Language::Markdown),
@@ -352,69 +352,69 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_headings_and_tables_are_not_prose() {
+    fn test_code_fences_headings_and_tables_are_not_prose() {
         let text = "# Title\n\n```\nlet x = 1.\n```\n| a | b |\nText.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Text."]);
     }
 
     #[test]
-    fn an_indented_code_block_is_not_prose() {
+    fn test_an_indented_code_block_is_not_prose() {
         let text = "Intro.\n\n    let x = 1. It is really fast.\n\n\tcargo test\n\nMore.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Intro.", "More."]);
         assert_eq!(block_texts("    code\nText.\n", Language::Markdown), ["Text."]);
     }
 
     #[test]
-    fn an_indented_line_inside_a_paragraph_continues_it() {
+    fn test_an_indented_line_inside_a_paragraph_continues_it() {
         let text = "One line\n    still prose.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["One line\n    still prose."]);
     }
 
     #[test]
-    fn an_indented_list_continuation_is_prose_but_deeper_code_is_not() {
+    fn test_an_indented_list_continuation_is_prose_but_deeper_code_is_not() {
         let text = "- Item one.\n\n    Still the item.\n\n      code inside the item\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Item one.", "Still the item."]);
     }
 
     #[test]
-    fn a_fence_closes_only_on_its_own_marker_and_length() {
+    fn test_a_fence_closes_only_on_its_own_marker_and_length() {
         let text = "```\ncode\n~~~\nstill code\n```\n````\n```\nin code\n````\nText.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Text."]);
     }
 
     #[test]
-    fn a_fence_marker_inside_an_indented_code_block_opens_no_fence() {
+    fn test_a_fence_marker_inside_an_indented_code_block_opens_no_fence() {
         let text = "Intro.\n\n    ```\n\nText.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Intro.", "Text."]);
     }
 
     #[test]
-    fn front_matter_is_not_prose() {
+    fn test_front_matter_is_not_prose() {
         let text = "---\ntitle: Notes\n---\nBody.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Body."]);
     }
 
     #[test]
-    fn git_comments_are_skipped_and_the_scissors_line_ends_the_prose() {
+    fn test_git_comments_are_skipped_and_the_scissors_line_ends_the_prose() {
         let text = "fix: a thing\n\nBody.\n# Please enter\n# ---- >8 ----\ndiff --git a b\n";
         assert_eq!(block_texts(text, Language::GitCommit), ["fix: a thing", "Body."]);
     }
 
     #[test]
-    fn jj_comments_are_skipped_and_ignore_rest_ends_the_prose() {
+    fn test_jj_comments_are_skipped_and_ignore_rest_ends_the_prose() {
         let text =
             "Body.\nJJ: Lines starting with \"JJ:\" are removed.\nJJ: ignore-rest\nraw diff\n";
         assert_eq!(block_texts(text, Language::JjDescription), ["Body."]);
     }
 
     #[test]
-    fn a_hash_line_is_a_comment_in_git_but_prose_in_jj() {
+    fn test_a_hash_line_is_a_comment_in_git_but_prose_in_jj() {
         assert_eq!(block_texts("# heading\n", Language::GitCommit), Vec::<String>::new());
         assert_eq!(block_texts("# heading\n", Language::JjDescription), ["# heading"]);
     }
 
     #[test]
-    fn inline_code_and_urls_become_one_placeholder_word() {
+    fn test_inline_code_and_urls_become_one_placeholder_word() {
         let prose = prose("Run `cargo test --all` or see https://x.y/a.b now.", Language::Markdown);
         let expected = format!("Run x{} or see x{} now.", " ".repeat(17), " ".repeat(14));
         assert_eq!(prose.masked, expected);
@@ -422,13 +422,13 @@ mod tests {
     }
 
     #[test]
-    fn link_targets_are_masked() {
+    fn test_link_targets_are_masked() {
         let prose = prose("See [the docs](https://a.b/2026-12-09).", Language::Markdown);
         assert!(!prose.masked.contains("2026"));
     }
 
     #[test]
-    fn masked_text_keeps_byte_offsets_for_multibyte_text() {
+    fn test_masked_text_keeps_byte_offsets_for_multibyte_text() {
         let text = "Café `naïve` déjà vu.";
         let prose = prose(text, Language::Markdown);
         assert_eq!(prose.masked.len(), text.len());
@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn sentences_split_on_terminal_punctuation_but_not_abbreviations() {
+    fn test_sentences_split_on_terminal_punctuation_but_not_abbreviations() {
         let text = "First one, e.g. this. Second? \"Third.\" Fourth";
         let split: Vec<&str> =
             sentences(text, 0..text.len()).iter().map(|s| &text[s.clone()]).collect();
@@ -448,20 +448,20 @@ mod tests {
     }
 
     #[test]
-    fn a_period_inside_a_token_does_not_end_a_sentence() {
+    fn test_a_period_inside_a_token_does_not_end_a_sentence() {
         let text = "Version 1.2 ships today.";
         assert_eq!(sentences(text, 0..text.len()).len(), 1);
     }
 
     #[test]
-    fn empty_and_whitespace_input_has_no_blocks_or_sentences() {
+    fn test_empty_and_whitespace_input_has_no_blocks_or_sentences() {
         assert_eq!(prose("", Language::Markdown).blocks, Vec::<Range<usize>>::new());
         assert_eq!(prose("  \n\n", Language::Markdown).blocks, Vec::<Range<usize>>::new());
         assert_eq!(sentences("   ", 0..3), Vec::<Range<usize>>::new());
     }
 
     #[test]
-    fn words_trim_surrounding_punctuation_and_drop_bare_punctuation() {
+    fn test_words_trim_surrounding_punctuation_and_drop_bare_punctuation() {
         let text = "(hello), -- world's end.";
         let found: Vec<&str> =
             words(text, 0..text.len()).iter().map(|w| &text[w.clone()]).collect();

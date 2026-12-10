@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_over_the_limit_is_flagged_and_one_at_the_limit_is_not() {
+    fn test_a_sentence_over_the_limit_is_flagged_and_one_at_the_limit_is_not() {
         let at_limit = format!("{}.", vec!["word"; MAX_SENTENCE_WORDS].join(" "));
         let over = format!("{}.", vec!["word"; MAX_SENTENCE_WORDS + 1].join(" "));
         assert_eq!(rules(&at_limit), Vec::<&str>::new());
@@ -205,13 +205,13 @@ mod tests {
     }
 
     #[test]
-    fn code_spans_count_as_one_word_toward_sentence_length() {
+    fn test_code_spans_count_as_one_word_toward_sentence_length() {
         let words = vec!["word"; MAX_SENTENCE_WORDS - 1].join(" ");
         assert_eq!(rules(&format!("{words} `a b c d e f`.")), Vec::<&str>::new());
     }
 
     #[test]
-    fn numeric_dates_get_a_month_name_fix() {
+    fn test_numeric_dates_get_a_month_name_fix() {
         let found = findings("Ship on 10-09, not 2026-12-09.");
         let fixes: Vec<&str> =
             found.iter().filter_map(|f| f.fix.as_ref()).map(|f| f.text.as_str()).collect();
@@ -219,14 +219,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_date_is_a_warning_with_a_preferred_fix() {
+    fn test_a_full_date_is_a_warning_with_a_preferred_fix() {
         let found = findings("Ship on 2026-12-09.").remove(0);
         assert_eq!(found.severity, DiagnosticSeverity::WARNING);
         assert!(found.fix.unwrap().preferred);
     }
 
     #[test]
-    fn a_month_and_day_is_a_hint_whose_fix_is_not_preferred() {
+    fn test_a_month_and_day_is_a_hint_whose_fix_is_not_preferred() {
         let found = findings("It takes 10-15 minutes.").remove(0);
         assert_eq!(found.rule, "numeric-date");
         assert_eq!(found.severity, DiagnosticSeverity::HINT);
@@ -235,14 +235,14 @@ mod tests {
     }
 
     #[test]
-    fn things_shaped_like_dates_but_out_of_range_are_not_dates() {
+    fn test_things_shaped_like_dates_but_out_of_range_are_not_dates() {
         for token in ["13-01", "00-10", "12-32", "12-00", "1-5", "2026-1-09", "ab-cd", "10-09-"] {
             assert_eq!(month_name_date(token), None, "{token}");
         }
     }
 
     #[test]
-    fn dates_inside_code_and_urls_are_ignored() {
+    fn test_dates_inside_code_and_urls_are_ignored() {
         assert_eq!(
             rules("Run `date 10-09` or open https://a.b/2026-12-09 today."),
             Vec::<&str>::new()
@@ -250,14 +250,14 @@ mod tests {
     }
 
     #[test]
-    fn a_filler_word_fix_deletes_it_with_one_space() {
+    fn test_a_filler_word_fix_deletes_it_with_one_space() {
         assert_eq!(findings("This is Really fast.")[0].rule, "filler-word");
         assert_eq!(fixed("This is Really fast."), "This is fast.");
         assert_eq!(fixed("It is fast really"), "It is fast");
     }
 
     #[test]
-    fn a_filler_word_fix_takes_the_comma_after_it_and_capitalizes_the_next_word() {
+    fn test_a_filler_word_fix_takes_the_comma_after_it_and_capitalizes_the_next_word() {
         assert_eq!(fixed("Really, it works."), "It works.");
         assert_eq!(fixed("Done. Basically, ébauche works."), "Done. Ébauche works.");
         assert_eq!(fixed("\"Really, it works.\""), "\"It works.\"");
@@ -265,21 +265,21 @@ mod tests {
     }
 
     #[test]
-    fn a_filler_word_fix_takes_the_comma_before_it_when_nothing_follows() {
+    fn test_a_filler_word_fix_takes_the_comma_before_it_when_nothing_follows() {
         assert_eq!(fixed("It is fast, really"), "It is fast");
         assert_eq!(fixed("It is fast, really."), "It is fast.");
         assert_eq!(fixed("It is, really, fast."), "It is fast.");
     }
 
     #[test]
-    fn a_filler_word_fix_does_not_capitalize_code_or_a_url() {
+    fn test_a_filler_word_fix_does_not_capitalize_code_or_a_url() {
         assert_eq!(fixed("Really, `cargo` works."), "`cargo` works.");
         assert_eq!(fixed("Really, https://a.b works."), "https://a.b works.");
         assert_eq!(fixed("It is really, `cargo`."), "It is `cargo`.");
     }
 
     #[test]
-    fn words_that_contain_a_filler_are_not_fillers() {
+    fn test_words_that_contain_a_filler_are_not_fillers() {
         assert_eq!(rules("Every veryfine reality check."), Vec::<&str>::new());
     }
 }

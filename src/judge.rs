@@ -312,7 +312,7 @@ mod tests {
     use crate::testing::{answering, refusing, serve_once, stub_client};
 
     #[test]
-    fn a_judgment_posts_every_question_and_reads_the_violation_probability() {
+    fn test_a_judgment_posts_every_question_and_reads_the_violation_probability() {
         let (base, server) = serve_once(200, answering(0.9));
         let verdicts = stub_client(&base, "key").judge("It was decided.").unwrap();
         let (head, sent) = server.join().unwrap();
@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn the_decisions_url_is_used_as_given() {
+    fn test_the_decisions_url_is_used_as_given() {
         let (base, server) = serve_once(200, answering(0.1));
         let url = format!("{base}/gateway/liquid/decide");
         Liquid::new(url, Key::Fixed("key".into())).judge("Text.").unwrap();
@@ -336,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_command_runs_for_each_request_and_its_output_is_the_token() {
+    fn test_a_key_command_runs_for_each_request_and_its_output_is_the_token() {
         let (base, server) = serve_once(200, answering(0.1));
         let key = Key::Command("printf ' fresh-token\\n'".into());
         Liquid::new(format!("{base}/d"), key).judge("Text.").unwrap();
@@ -345,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_key_command_stops_the_request_and_reports_its_stderr() {
+    fn test_a_failing_key_command_stops_the_request_and_reports_its_stderr() {
         let key = Key::Command("echo; echo 'not signed in; run login' >&2; exit 3".into());
         let error = Liquid::new(refusing(), key).judge("Text.").unwrap_err();
         let expected = "exited with status 3: not signed in; run login";
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_command_that_prints_nothing_fails() {
+    fn test_a_key_command_that_prints_nothing_fails() {
         let error = Liquid::new(refusing(), Key::Command("true".into())).judge("Text.");
         assert_eq!(error, Err(JudgeError::KeyCommand("printed no token: no message".into())));
     }
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn configuration_needs_exactly_one_key_source_and_an_http_url() {
+    fn test_configuration_needs_exactly_one_key_source_and_an_http_url() {
         assert!(config_error(&[]).starts_with("Neither LIQUID_API_KEY nor"));
         let both = [("LIQUID_API_KEY", "k"), ("LIQUID_API_KEY_COMMAND", "c")];
         assert!(config_error(&both).contains("both set"));
@@ -374,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_http_is_refused_for_a_remote_host() {
+    fn test_plain_http_is_refused_for_a_remote_host() {
         for url in
             ["http://llm.example/decide", "http://10.0.0.1:8080/d", "http://127.evil.example/d"]
         {
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_http_is_allowed_for_a_loopback_host() {
+    fn test_plain_http_is_allowed_for_a_loopback_host() {
         for url in [
             "http://127.0.0.1:8080/d",
             "http://localhost/d",
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_command_and_a_url_configure_the_client() {
+    fn test_a_key_command_and_a_url_configure_the_client() {
         let vars = |name: &str| match name {
             "LIQUID_API_KEY_COMMAND" => Some("token-helper print".to_string()),
             "LIQUID_DECISIONS_URL" => Some("https://llm.example/decisions/v1/systemone".into()),
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn an_error_status_is_reported_without_the_body() {
+    fn test_an_error_status_is_reported_without_the_body() {
         let marker = "PARAGRAPH-TEXT-MARKER";
         let (base, server) = serve_once(401, json!({ "error": { "message": marker } }).to_string());
         let error = stub_client(&base, "bad").judge(marker).unwrap_err();
@@ -423,14 +423,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_is_not_json_is_unreadable() {
+    fn test_a_reply_that_is_not_json_is_unreadable() {
         let (base, server) = serve_once(200, "not json".into());
         assert_eq!(stub_client(&base, "key").judge("Text."), Err(JudgeError::Unreadable));
         server.join().unwrap();
     }
 
     #[test]
-    fn a_missing_answer_or_unknown_choice_is_undecided() {
+    fn test_a_missing_answer_or_unknown_choice_is_undecided() {
         let missing = Reply { answers: HashMap::new() };
         assert_eq!(verdicts(&missing), Err(JudgeError::Undecided("passive-voice")));
         let reply: Reply = serde_json::from_value(json!({ "answers": {
@@ -441,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn without_probabilities_the_choice_sets_the_probability() {
+    fn test_without_probabilities_the_choice_sets_the_probability() {
         let answers: serde_json::Map<String, Value> = QUESTIONS
             .iter()
             .map(|q| (q.rule.to_string(), json!({ "choice": VIOLATION })))
@@ -453,13 +453,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_connection_is_a_transport_error() {
+    fn test_a_refused_connection_is_a_transport_error() {
         let error = stub_client(&refusing(), "key").judge("Text.").unwrap_err();
         assert!(matches!(error, JudgeError::Transport(_)), "{error:?}");
     }
 
     #[test]
-    fn only_key_network_and_rate_limit_failures_fail_every_request() {
+    fn test_only_key_network_and_rate_limit_failures_fail_every_request() {
         let shared = [
             JudgeError::KeyCommand(String::new()),
             JudgeError::Transport(String::new()),
@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn severity_follows_the_thresholds() {
+    fn test_severity_follows_the_thresholds() {
         assert_eq!(severity(0.95), Some(DiagnosticSeverity::WARNING));
         assert_eq!(severity(WARNING_AT), Some(DiagnosticSeverity::WARNING));
         assert_eq!(severity(0.6), Some(DiagnosticSeverity::HINT));

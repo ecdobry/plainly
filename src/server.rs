@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn without_liquid_the_server_logs_why_and_publishes_code_findings() {
+    fn test_without_liquid_the_server_logs_why_and_publishes_code_findings() {
         let client = Client::start(Err(OFF.into()));
         let log = client.next(LogMessage::METHOD);
         assert_eq!(log["message"], format!("plainly: {OFF}"));
@@ -561,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_republishes_and_a_close_clears() {
+    fn test_a_change_republishes_and_a_close_clears() {
         let client = Client::start(Err(OFF.into()));
         client.open("It is really fast.");
         assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["filler-word"]);
@@ -580,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn a_code_action_applies_the_fix_for_the_finding_under_the_cursor() {
+    fn test_a_code_action_applies_the_fix_for_the_finding_under_the_cursor() {
         let mut client = Client::start(Err(OFF.into()));
         client.open("Ship on 10-09.");
         client.next(PublishDiagnostics::METHOD);
@@ -600,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_certain_fix_is_preferred() {
+    fn test_only_a_certain_fix_is_preferred() {
         let mut client = Client::start(Err(OFF.into()));
         client.open("Ship on 2026-10-09.");
         client.next(PublishDiagnostics::METHOD);
@@ -616,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_arrive_as_paragraph_diagnostics_after_the_code_findings() {
+    fn test_verdicts_arrive_as_paragraph_diagnostics_after_the_code_findings() {
         let (base, liquid) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_paragraph_is_not_sent_for_judgment() {
+    fn test_a_short_paragraph_is_not_sent_for_judgment() {
         let (base, _liquid) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("Too short.");
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_paragraph_that_has_a_verdict_is_not_judged_again() {
+    fn test_a_saved_paragraph_that_has_a_verdict_is_not_judged_again() {
         let (base, liquid) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("The release was delayed by the team.");
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_failure_for_many_paragraphs_is_logged_once() {
+    fn test_the_same_failure_for_many_paragraphs_is_logged_once() {
         let client = Client::start(Ok(stub_client(&refusing(), "key")));
         client.open("The first paragraph was written badly.\n\nThe second one was written badly.");
         client.next(PublishDiagnostics::METHOD);
@@ -669,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_that_returns_after_a_success_is_logged_again() {
+    fn test_a_failure_that_returns_after_a_success_is_logged_again() {
         let replies = vec![(500, "{}".into()), (200, answering(0.1)), (500, "{}".into())];
         let (base, liquid) = serve(replies);
         let client = Client::start(Ok(stub_client(&base, "key")));
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn a_close_forgets_the_verdicts_of_its_paragraphs() {
+    fn test_a_close_forgets_the_verdicts_of_its_paragraphs() {
         let (base, liquid) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
@@ -707,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_forgets_the_verdicts_of_paragraphs_that_are_gone() {
+    fn test_a_save_forgets_the_verdicts_of_paragraphs_that_are_gone() {
         let (base, liquid) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
@@ -729,7 +729,7 @@ mod tests {
                                     The third paragraph was written.";
 
     #[test]
-    fn a_failure_that_every_request_would_share_drops_the_waiting_paragraphs() {
+    fn test_a_failure_that_every_request_would_share_drops_the_waiting_paragraphs() {
         let (base, liquid) = serve(vec![(401, "{}".into())]);
         let client = Client::start(Ok(stub_client(&base, "bad")));
         client.open(THREE_PARAGRAPHS);
@@ -742,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_paragraph_whose_document_closed_is_not_sent() {
+    fn test_a_waiting_paragraph_whose_document_closed_is_not_sent() {
         let (base, liquid) = serve(vec![(200, answering(0.1))]);
         let slow_key = Key::Command("sleep 0.5; echo key".into());
         let client = Client::start(Ok(Liquid::new(format!("{base}/d"), slow_key)));
@@ -757,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_judgment_is_logged_once_and_names_the_fix() {
+    fn test_a_failed_judgment_is_logged_once_and_names_the_fix() {
         let (base, liquid) = serve_once(401, "{}".into());
         let client = Client::start(Ok(stub_client(&base, "bad")));
         client.open("The release was delayed by the team.");
@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_request_gets_method_not_found() {
+    fn test_an_unknown_request_gets_method_not_found() {
         let mut client = Client::start(Err(OFF.into()));
         client.next_id += 1;
         let request = Request::new(client.next_id.into(), "textDocument/hover".into(), json!({}));
