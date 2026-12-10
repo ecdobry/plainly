@@ -4,6 +4,28 @@ plainly is a language server that checks prose against plain-language rules. Cod
 
 It reads Markdown, git commit messages and jj descriptions.
 
+## Install
+
+Run it once with Nix, without installing it:
+
+```sh
+nix run github:ecdobry/plainly
+```
+
+Install it into your Nix profile:
+
+```sh
+nix profile install github:ecdobry/plainly
+```
+
+Install it with Cargo. This needs Rust 1.88 or later and a C compiler:
+
+```sh
+cargo install --git https://github.com/ecdobry/plainly
+```
+
+Each method puts a `plainly` binary on your `PATH`. Point your editor at it as shown in [Helix](#helix).
+
 ## Rules
 
 Code rules run on every change:
