@@ -11,7 +11,7 @@ Code rules run on every change:
 | Rule | Flags | Fix |
 |---|---|---|
 | `long-sentence` | A sentence over 25 words | None |
-| `numeric-date` | `10-09` or `2026-10-09` | Writes `Oct 9` or `Oct 9, 2026` |
+| `numeric-date` | `2026-10-09` as a warning. `10-09` as a hint, because it can be a range such as "10-15 minutes". | Writes `Oct 9, 2026` or `Oct 9`. Only the fix for the full date is preferred. |
 | `filler-word` | Words such as "really", "very" or "basically" | Deletes the word |
 
 Judgment rules run when a document opens and when it is saved. plainly sends each paragraph of four or more words to Liquid once, and asks every judgment question in that one request:

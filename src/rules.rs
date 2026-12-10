@@ -41,6 +41,8 @@ pub struct Fix {
     pub title: String,
     pub range: Range<usize>,
     pub text: String,
+    /// Whether an editor may apply the fix without asking, because it is right every time.
+    pub preferred: bool,
 }
 
 /// Runs every code rule over the prose of a document.
@@ -69,19 +71,35 @@ fn long_sentence(prose: &Prose, sentence: Range<usize>) -> Option<Finding> {
     })
 }
 
+/// A `YYYY-MM-DD` token is a date. An `MM-DD` token can be a range such as "10-15 minutes", so
+/// it is only a hint and its fix is not preferred.
 fn numeric_date(prose: &Prose, word: Range<usize>) -> Option<Finding> {
-    let written = month_name_date(&prose.masked[word.clone()])?;
+    let (written, certain) = month_name_date(&prose.masked[word.clone()])?;
+    let (message, severity) = if certain {
+        (format!("Write the date with a month name: {written}."), DiagnosticSeverity::WARNING)
+    } else {
+        (
+            format!("If this is a date, write it with a month name: {written}."),
+            DiagnosticSeverity::HINT,
+        )
+    };
     Some(Finding {
         range: word.clone(),
         rule: "numeric-date",
-        message: format!("Write the date with a month name: {written}."),
-        severity: DiagnosticSeverity::WARNING,
-        fix: Some(Fix { title: format!("Write \"{written}\""), range: word, text: written }),
+        message,
+        severity,
+        fix: Some(Fix {
+            title: format!("Write \"{written}\""),
+            range: word,
+            text: written,
+            preferred: certain,
+        }),
     })
 }
 
-/// `MM-DD` as `Oct 9`, and `YYYY-MM-DD` as `Oct 9, 2026`. Anything else is not a date.
-fn month_name_date(token: &str) -> Option<String> {
+/// `MM-DD` as `Oct 9`, and `YYYY-MM-DD` as `Oct 9, 2026`. Anything else is not a date. The
+/// flag is `true` only for the form with a year, which cannot be a number range.
+fn month_name_date(token: &str) -> Option<(String, bool)> {
     let parts: Vec<&str> = token.split('-').collect();
     if !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
         return None;
@@ -98,8 +116,8 @@ fn month_name_date(token: &str) -> Option<String> {
         return None;
     }
     Some(match year {
-        Some(year) => format!("{name} {day}, {year}"),
-        None => format!("{name} {day}"),
+        Some(year) => (format!("{name} {day}, {year}"), true),
+        None => (format!("{name} {day}"), false),
     })
 }
 
@@ -117,6 +135,7 @@ fn filler(prose: &Prose, word: Range<usize>) -> Option<Finding> {
             title: format!("Delete \"{text}\""),
             range: with_one_space(&prose.masked, word),
             text: String::new(),
+            preferred: true,
         }),
     })
 }
@@ -169,6 +188,22 @@ mod tests {
         let fixes: Vec<&str> =
             found.iter().filter_map(|f| f.fix.as_ref()).map(|f| f.text.as_str()).collect();
         assert_eq!(fixes, ["Oct 9", "Dec 9, 2026"]);
+    }
+
+    #[test]
+    fn a_full_date_is_a_warning_with_a_preferred_fix() {
+        let found = findings("Ship on 2026-12-09.").remove(0);
+        assert_eq!(found.severity, DiagnosticSeverity::WARNING);
+        assert!(found.fix.unwrap().preferred);
+    }
+
+    #[test]
+    fn a_month_and_day_is_a_hint_whose_fix_is_not_preferred() {
+        let found = findings("It takes 10-15 minutes.").remove(0);
+        assert_eq!(found.rule, "numeric-date");
+        assert_eq!(found.severity, DiagnosticSeverity::HINT);
+        assert!(found.message.starts_with("If this is a date"));
+        assert!(!found.fix.unwrap().preferred);
     }
 
     #[test]

@@ -329,6 +329,7 @@ impl Server {
             .filter(|finding| overlaps(index.range(finding.range.clone()), params.range))
             .filter_map(|finding| {
                 let fix = finding.fix?;
+                let preferred = fix.preferred;
                 let edit = TextEdit::new(index.range(fix.range), fix.text);
                 let found = diagnostic(
                     index.range(finding.range),
@@ -344,7 +345,7 @@ impl Server {
                         changes: Some(HashMap::from([(uri.clone(), vec![edit])])),
                         ..Default::default()
                     }),
-                    is_preferred: Some(true),
+                    is_preferred: Some(preferred),
                     ..Default::default()
                 }))
             })
@@ -525,6 +526,23 @@ mod tests {
         assert_eq!(edit["newText"], "Oct 9");
         assert_eq!(edit["range"]["start"]["character"], 8);
         assert_eq!(edit["range"]["end"]["character"], 13);
+        assert_eq!(actions[0]["isPreferred"], false);
+        client.stop();
+    }
+
+    #[test]
+    fn only_a_certain_fix_is_preferred() {
+        let mut client = Client::start(Err(OFF.into()));
+        client.open("Ship on 2026-10-09.");
+        client.next(PublishDiagnostics::METHOD);
+        let params = json!({
+            "textDocument": TextDocumentIdentifier::new("file:///draft.md".parse().unwrap()),
+            "range": { "start": { "line": 0, "character": 10 }, "end": { "line": 0, "character": 10 } },
+            "context": { "diagnostics": [] },
+        });
+        let actions = client.request(CodeActionRequest::METHOD, params);
+        assert_eq!(actions[0]["edit"]["changes"]["file:///draft.md"][0]["newText"], "Oct 9, 2026");
+        assert_eq!(actions[0]["isPreferred"], true);
         client.stop();
     }
 
