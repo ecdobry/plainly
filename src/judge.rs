@@ -200,12 +200,12 @@ impl Liquid {
             }
         };
         let url = var("LIQUID_DECISIONS_URL").unwrap_or_else(|| DEFAULT_URL.into());
-        if !url.starts_with("https://") && !url.starts_with("http://") {
-            return Err(format!(
-                "LIQUID_DECISIONS_URL is {url:?}, not an http or https URL, so judgment rules \
-                 are off. Fix it and restart the server."
-            ));
-        }
+        check_url(&url).map_err(|problem| {
+            format!(
+                "LIQUID_DECISIONS_URL is {url:?}. {problem} Judgment rules are off. Fix it and \
+                 restart the server."
+            )
+        })?;
         Ok(Self::new(url, key))
     }
 
@@ -236,6 +236,27 @@ impl Liquid {
         let reply: Reply = response.body_mut().read_json().map_err(|_| JudgeError::Unreadable)?;
         verdicts(&reply)
     }
+}
+
+/// Accepts any https URL, and an http URL only for a loopback host. Plain http elsewhere
+/// would send the bearer token in cleartext.
+fn check_url(url: &str) -> Result<(), &'static str> {
+    let uri: ureq::http::Uri = url.parse().map_err(|_| "It is not a valid URL.")?;
+    let host = uri.host().unwrap_or_default();
+    match uri.scheme_str() {
+        Some("https") if !host.is_empty() => Ok(()),
+        Some("http") if is_loopback(host) => Ok(()),
+        Some("http") if !host.is_empty() => Err("Plain http would send the key unencrypted. \
+                                                 Use https, or use http only for 127.0.0.1, \
+                                                 ::1 or localhost."),
+        _ => Err("It is not an http or https URL."),
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// A short name for a transport failure. ureq's own messages can quote a body.
@@ -342,6 +363,30 @@ mod tests {
         assert!(config_error(&both).contains("both set"));
         let bad_url = [("LIQUID_API_KEY", "k"), ("LIQUID_DECISIONS_URL", "llm.example/decide")];
         assert!(config_error(&bad_url).starts_with("LIQUID_DECISIONS_URL is \"llm.example"));
+    }
+
+    #[test]
+    fn plain_http_is_refused_for_a_remote_host() {
+        for url in
+            ["http://llm.example/decide", "http://10.0.0.1:8080/d", "http://127.evil.example/d"]
+        {
+            let error = config_error(&[("LIQUID_API_KEY", "k"), ("LIQUID_DECISIONS_URL", url)]);
+            assert!(error.contains("unencrypted"), "{url}: {error}");
+            assert!(error.contains("Use https"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn plain_http_is_allowed_for_a_loopback_host() {
+        for url in [
+            "http://127.0.0.1:8080/d",
+            "http://localhost/d",
+            "http://LOCALHOST:9/d",
+            "http://[::1]:8080/d",
+            "https://llm.example/d",
+        ] {
+            assert_eq!(check_url(url), Ok(()), "{url}");
+        }
     }
 
     #[test]

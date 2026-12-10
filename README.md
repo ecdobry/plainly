@@ -33,7 +33,7 @@ plainly skips code blocks, inline code, URLs, Markdown headings and tables, fron
 |---|---|---|
 | `LIQUID_API_KEY` | None | A fixed bearer token for the decisions endpoint. |
 | `LIQUID_API_KEY_COMMAND` | None | A shell command that prints a bearer token. plainly runs it before every request, so a short-lived token stays fresh. |
-| `LIQUID_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` | The full URL of the System One decisions endpoint, such as an LLM gateway's route. |
+| `LIQUID_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` | The full URL of the System One decisions endpoint, such as an LLM gateway's route. It must use `https`, except for a loopback host such as `127.0.0.1`, `::1` or `localhost`. |
 
 Set one of `LIQUID_API_KEY` or `LIQUID_API_KEY_COMMAND`. With neither, or with both, only the code rules run, and plainly logs why.
 
