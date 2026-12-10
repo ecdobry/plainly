@@ -6,7 +6,8 @@
 }:
 rustPlatform.buildRustPackage {
   pname = "plainly";
-  version = "0.1.0";
+  # release-please bumps the version in Cargo.toml.
+  version = (lib.importTOML ./Cargo.toml).package.version;
 
   src = lib.fileset.toSource {
     root = ./.;

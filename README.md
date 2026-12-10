@@ -18,6 +18,14 @@ Install it into your Nix profile:
 nix profile install github:ecdobry/plainly
 ```
 
+Download a release binary for macOS on Apple silicon (`aarch64-apple-darwin`) or Linux on x86_64 (`x86_64-unknown-linux-gnu`). Each tarball has a `.sha256` file beside it:
+
+```sh
+gh release download --repo ecdobry/plainly --pattern '*-aarch64-apple-darwin.tar.gz*'
+shasum -a 256 -c plainly-*-aarch64-apple-darwin.tar.gz.sha256
+tar -xzf plainly-*-aarch64-apple-darwin.tar.gz
+```
+
 Install it with Cargo. This needs Rust 1.88 or later and a C compiler:
 
 ```sh
