@@ -233,6 +233,8 @@ pub fn prose(text: &str, language: Language) -> Prose {
     for block in &blocks {
         mask_inline(&mut masked, block.clone());
     }
+    // Every masked range starts and ends at a line break or an ASCII delimiter, so it falls on
+    // character boundaries, and `blank` and `placeholder` write only ASCII. The bytes stay UTF-8.
     let masked = String::from_utf8(masked).expect("masking writes only ASCII over whole chars");
     Prose { masked, blocks }
 }

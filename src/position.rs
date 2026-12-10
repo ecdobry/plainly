@@ -59,8 +59,10 @@ impl<'a> LineIndex<'a> {
     }
 }
 
+/// LSP positions are `u32`. Only a document over 4 GiB can exceed that, and no editor sends
+/// one, so clamping never moves a real position.
 fn to_u32(value: usize) -> u32 {
-    u32::try_from(value).expect("LSP positions fit in u32 for any document an editor can open")
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
