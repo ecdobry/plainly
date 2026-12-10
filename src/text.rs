@@ -43,14 +43,55 @@ enum Line {
     Item(usize),
 }
 
+/// Lines indented this many columns, outside a paragraph or list item, are an indented code
+/// block.
+const CODE_INDENT: usize = 4;
+
+/// An open code fence: its marker character, how many it repeats, and its indent in columns.
+struct Fence {
+    marker: char,
+    len: usize,
+    indent: usize,
+}
+
+impl Fence {
+    fn open(trimmed: &str, indent: usize) -> Option<Self> {
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = trimmed.chars().take_while(|&c| c == marker).count();
+        (len >= 3).then_some(Self { marker, len, indent })
+    }
+
+    /// A closer uses the same marker at least as many times, and nothing follows it.
+    fn closed_by(&self, trimmed: &str, indent: usize) -> bool {
+        let len = trimmed.chars().take_while(|&c| c == self.marker).count();
+        len >= self.len
+            && trimmed[len * self.marker.len_utf8()..].trim().is_empty()
+            && indent < self.indent + CODE_INDENT
+    }
+}
+
 struct Scanner {
     language: Language,
-    fence: bool,
+    fence: Option<Fence>,
     front_matter: bool,
+    /// The previous line was prose, so an indented line continues it.
+    in_paragraph: bool,
+    /// The column where the content of the open list item starts.
+    list_content: Option<usize>,
 }
 
 impl Scanner {
+    fn new(language: Language) -> Self {
+        Self { language, fence: None, front_matter: false, in_paragraph: false, list_content: None }
+    }
+
     fn classify(&mut self, index: usize, line: &str) -> Line {
+        let kind = self.kind(index, line);
+        self.in_paragraph = matches!(kind, Line::Prose(_) | Line::Item(_));
+        kind
+    }
+
+    fn kind(&mut self, index: usize, line: &str) -> Line {
         let trimmed = line.trim_start();
         if self.front_matter {
             self.front_matter = line != "---";
@@ -60,23 +101,39 @@ impl Scanner {
             self.front_matter = true;
             return Line::Skip;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            self.fence = !self.fence;
+        let indent = columns(line);
+        if let Some(fence) = &self.fence {
+            if fence.closed_by(trimmed, indent) {
+                self.fence = None;
+            }
             return Line::Skip;
         }
-        if self.fence {
+        if trimmed.is_empty() {
+            return Line::Blank;
+        }
+        if !self.in_paragraph && self.list_content.is_some_and(|content| indent < content) {
+            self.list_content = None;
+        }
+        let code_indent = self.list_content.unwrap_or(0) + CODE_INDENT;
+        if indent < code_indent
+            && let Some(fence) = Fence::open(trimmed, indent)
+        {
+            self.fence = Some(fence);
+            return Line::Skip;
+        }
+        if indent >= code_indent && !self.in_paragraph {
             return Line::Skip;
         }
         if let Some(line) = self.comment(line, trimmed) {
             return line;
         }
-        if trimmed.is_empty() {
-            return Line::Blank;
-        }
-        let indent = line.len() - trimmed.len();
+        let offset = line.len() - trimmed.len();
         match item_marker(trimmed) {
-            Some(marker) => Line::Item(indent + marker),
-            None => Line::Prose(indent + quote_marker(trimmed)),
+            Some(marker) => {
+                self.list_content = Some(indent + marker);
+                Line::Item(offset + marker)
+            }
+            None => Line::Prose(offset + quote_marker(trimmed)),
         }
     }
 
@@ -105,6 +162,19 @@ fn item_marker(trimmed: &str) -> Option<usize> {
     (digits > 0 && (rest.starts_with(". ") || rest.starts_with(") "))).then_some(digits + 2)
 }
 
+/// The width of a line's leading whitespace, with tab stops every four columns.
+fn columns(line: &str) -> usize {
+    let mut width = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => width += 1,
+            b'\t' => width += 4 - width % 4,
+            _ => break,
+        }
+    }
+    width
+}
+
 fn quote_marker(trimmed: &str) -> usize {
     trimmed.len() - trimmed.trim_start_matches(['>', ' ']).len()
 }
@@ -131,7 +201,7 @@ pub fn prose(text: &str, language: Language) -> Prose {
     let mut masked = text.as_bytes().to_vec();
     let mut blocks = Vec::new();
     let mut open: Option<Range<usize>> = None;
-    let mut scanner = Scanner { language, fence: false, front_matter: false };
+    let mut scanner = Scanner::new(language);
     let mut start = 0;
     for (index, raw) in text.split_inclusive('\n').enumerate() {
         let line = raw.trim_end_matches(['\n', '\r']);
@@ -285,6 +355,37 @@ mod tests {
     fn code_fences_headings_and_tables_are_not_prose() {
         let text = "# Title\n\n```\nlet x = 1.\n```\n| a | b |\nText.\n";
         assert_eq!(block_texts(text, Language::Markdown), ["Text."]);
+    }
+
+    #[test]
+    fn an_indented_code_block_is_not_prose() {
+        let text = "Intro.\n\n    let x = 1. It is really fast.\n\n\tcargo test\n\nMore.\n";
+        assert_eq!(block_texts(text, Language::Markdown), ["Intro.", "More."]);
+        assert_eq!(block_texts("    code\nText.\n", Language::Markdown), ["Text."]);
+    }
+
+    #[test]
+    fn an_indented_line_inside_a_paragraph_continues_it() {
+        let text = "One line\n    still prose.\n";
+        assert_eq!(block_texts(text, Language::Markdown), ["One line\n    still prose."]);
+    }
+
+    #[test]
+    fn an_indented_list_continuation_is_prose_but_deeper_code_is_not() {
+        let text = "- Item one.\n\n    Still the item.\n\n      code inside the item\n";
+        assert_eq!(block_texts(text, Language::Markdown), ["Item one.", "Still the item."]);
+    }
+
+    #[test]
+    fn a_fence_closes_only_on_its_own_marker_and_length() {
+        let text = "```\ncode\n~~~\nstill code\n```\n````\n```\nin code\n````\nText.\n";
+        assert_eq!(block_texts(text, Language::Markdown), ["Text."]);
+    }
+
+    #[test]
+    fn a_fence_marker_inside_an_indented_code_block_opens_no_fence() {
+        let text = "Intro.\n\n    ```\n\nText.\n";
+        assert_eq!(block_texts(text, Language::Markdown), ["Intro.", "Text."]);
     }
 
     #[test]

@@ -25,7 +25,7 @@ Judgment rules run when a document opens and when it is saved. plainly sends eac
 
 A violation probability of 80% or more is a warning. From 50% to 80% it is a hint. Below 50% plainly shows nothing. A judgment marks the whole paragraph, because the model answers for the paragraph and not for a span.
 
-plainly skips code blocks, inline code, URLs, Markdown headings and tables, front matter, and the comment lines that git and jj add.
+plainly skips fenced and indented code blocks, inline code, URLs, Markdown headings and tables, front matter, and the comment lines that git and jj add.
 
 ## Configuration
 
