@@ -45,16 +45,16 @@ pub struct Fix {
     pub preferred: bool,
 }
 
-/// Runs every code rule over the prose of a document.
-pub fn check(prose: &Prose) -> Vec<Finding> {
+/// Runs every code rule over `prose`, the prose of `source`.
+pub fn check(source: &str, prose: &Prose) -> Vec<Finding> {
     let mut findings = Vec::new();
     for block in &prose.blocks {
         for sentence in text::sentences(&prose.masked, block.clone()) {
-            findings.extend(long_sentence(prose, sentence));
-        }
-        for word in text::words(&prose.masked, block.clone()) {
-            findings.extend(numeric_date(prose, word.clone()));
-            findings.extend(filler(prose, word));
+            findings.extend(long_sentence(prose, sentence.clone()));
+            for word in text::words(&prose.masked, sentence.clone()) {
+                findings.extend(numeric_date(prose, word.clone()));
+                findings.extend(filler(source, prose, sentence.start, word));
+            }
         }
     }
     findings
@@ -121,34 +121,54 @@ fn month_name_date(token: &str) -> Option<(String, bool)> {
     })
 }
 
-fn filler(prose: &Prose, word: Range<usize>) -> Option<Finding> {
+fn filler(source: &str, prose: &Prose, sentence: usize, word: Range<usize>) -> Option<Finding> {
     let text = &prose.masked[word.clone()];
     if !FILLERS.contains(&text.to_lowercase().as_str()) {
         return None;
     }
+    let (range, replacement) = deletion(source, &prose.masked, sentence, word.clone());
     Some(Finding {
-        range: word.clone(),
+        range: word,
         rule: "filler-word",
         message: format!("Cut \"{text}\": it adds no meaning."),
         severity: DiagnosticSeverity::INFORMATION,
         fix: Some(Fix {
             title: format!("Delete \"{text}\""),
-            range: with_one_space(&prose.masked, word),
-            text: String::new(),
+            range,
+            text: replacement,
             preferred: true,
         }),
     })
 }
 
-/// Widens a word's range over the space after it, or else the space before it, so deleting
-/// the word leaves one space between its neighbours.
-fn with_one_space(masked: &str, word: Range<usize>) -> Range<usize> {
-    if masked[word.end..].starts_with(' ') {
-        word.start..word.end + 1
-    } else if masked[..word.start].ends_with(' ') {
-        word.start - 1..word.end
-    } else {
-        word
+/// The edit that deletes `word` and leaves its sentence well formed: one space between its
+/// neighbours, no stray comma, and a capital letter if the word started the sentence.
+///
+/// The capital comes from `source`, and only where it matches `masked`, so a masked code span
+/// or URL is never rewritten.
+fn deletion(
+    source: &str,
+    masked: &str,
+    sentence: usize,
+    word: Range<usize>,
+) -> (Range<usize>, String) {
+    let before = &masked[..word.start];
+    let after = &masked[word.end..];
+    if before.ends_with(", ") && !after.starts_with(' ') {
+        let end = word.end + usize::from(after.starts_with(','));
+        return (word.start - 2..end, String::new());
+    }
+    let Some(separator) = [", ", " "].into_iter().find(|s| after.starts_with(s)) else {
+        let start = if before.ends_with(' ') { word.start - 1 } else { word.start };
+        return (start..word.end, String::new());
+    };
+    let end = word.end + separator.len();
+    let starts_sentence = !masked[sentence..word.start].contains(char::is_alphanumeric);
+    match source[end..].chars().next() {
+        Some(next) if starts_sentence && next.is_lowercase() && masked[end..].starts_with(next) => {
+            (word.start..end + next.len_utf8(), next.to_uppercase().collect())
+        }
+        _ => (word.start..end, String::new()),
     }
 }
 
@@ -158,7 +178,15 @@ mod tests {
     use crate::text::{Language, prose};
 
     fn findings(text: &str) -> Vec<Finding> {
-        check(&prose(text, Language::Markdown))
+        check(text, &prose(text, Language::Markdown))
+    }
+
+    /// The text after applying the fix of the first finding.
+    fn fixed(text: &str) -> String {
+        let fix = findings(text).remove(0).fix.unwrap();
+        let mut fixed = text.to_string();
+        fixed.replace_range(fix.range, &fix.text);
+        fixed
     }
 
     fn rules(text: &str) -> Vec<&'static str> {
@@ -223,22 +251,31 @@ mod tests {
 
     #[test]
     fn a_filler_word_fix_deletes_it_with_one_space() {
-        let text = "This is Really fast.";
-        let found = findings(text);
-        assert_eq!(found[0].rule, "filler-word");
-        let fix = found[0].fix.as_ref().unwrap();
-        let mut fixed = text.to_string();
-        fixed.replace_range(fix.range.clone(), &fix.text);
-        assert_eq!(fixed, "This is fast.");
+        assert_eq!(findings("This is Really fast.")[0].rule, "filler-word");
+        assert_eq!(fixed("This is Really fast."), "This is fast.");
+        assert_eq!(fixed("It is fast really"), "It is fast");
     }
 
     #[test]
-    fn a_filler_word_at_the_end_takes_the_space_before_it() {
-        let text = "It is fast, really";
-        let fix = findings(text).remove(0).fix.unwrap();
-        let mut fixed = text.to_string();
-        fixed.replace_range(fix.range, &fix.text);
-        assert_eq!(fixed, "It is fast,");
+    fn a_filler_word_fix_takes_the_comma_after_it_and_capitalizes_the_next_word() {
+        assert_eq!(fixed("Really, it works."), "It works.");
+        assert_eq!(fixed("Done. Basically, ébauche works."), "Done. Ébauche works.");
+        assert_eq!(fixed("\"Really, it works.\""), "\"It works.\"");
+        assert_eq!(fixed("Very good work."), "Good work.");
+    }
+
+    #[test]
+    fn a_filler_word_fix_takes_the_comma_before_it_when_nothing_follows() {
+        assert_eq!(fixed("It is fast, really"), "It is fast");
+        assert_eq!(fixed("It is fast, really."), "It is fast.");
+        assert_eq!(fixed("It is, really, fast."), "It is fast.");
+    }
+
+    #[test]
+    fn a_filler_word_fix_does_not_capitalize_code_or_a_url() {
+        assert_eq!(fixed("Really, `cargo` works."), "`cargo` works.");
+        assert_eq!(fixed("Really, https://a.b works."), "https://a.b works.");
+        assert_eq!(fixed("It is really, `cargo`."), "It is `cargo`.");
     }
 
     #[test]

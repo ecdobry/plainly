@@ -357,7 +357,7 @@ impl Server {
     fn diagnostics(&self, document: &Document) -> Vec<Diagnostic> {
         let prose = text::prose(&document.text, document.language);
         let index = LineIndex::new(&document.text, self.encoding);
-        let mut diagnostics: Vec<Diagnostic> = rules::check(&prose)
+        let mut diagnostics: Vec<Diagnostic> = rules::check(&document.text, &prose)
             .into_iter()
             .map(|f| diagnostic(index.range(f.range), f.severity, f.rule, f.message))
             .collect();
@@ -392,7 +392,7 @@ impl Server {
         };
         let index = LineIndex::new(&document.text, self.encoding);
         let prose = text::prose(&document.text, document.language);
-        rules::check(&prose)
+        rules::check(&document.text, &prose)
             .into_iter()
             .filter(|finding| overlaps(index.range(finding.range.clone()), params.range))
             .filter_map(|finding| {

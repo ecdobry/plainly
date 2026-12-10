@@ -42,7 +42,7 @@ Code rules run on every change:
 |---|---|---|
 | `long-sentence` | A sentence over 25 words | None |
 | `numeric-date` | `2026-10-09` as a warning. `10-09` as a hint, because it can be a range such as "10-15 minutes". | Writes `Oct 9, 2026` or `Oct 9`. Only the fix for the full date is preferred. |
-| `filler-word` | Words such as "really", "very" or "basically" | Deletes the word |
+| `filler-word` | Words such as "really", "very" or "basically" | Deletes the word and a comma that goes with it. At the start of a sentence, it capitalizes the next word. |
 
 Judgment rules run when a document opens and when it is saved. plainly sends each paragraph of four or more words to Liquid once, and asks every judgment question in that one request:
 
