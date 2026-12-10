@@ -236,6 +236,7 @@ impl Server {
                 if let Some(params) =
                     self.params::<lsp_types::DidSaveTextDocumentParams>(notification)
                 {
+                    self.prune();
                     self.judge(&params.text_document.uri)?;
                 }
             }
@@ -244,6 +245,7 @@ impl Server {
                     self.params::<lsp_types::DidCloseTextDocumentParams>(notification)
                 {
                     self.documents.remove(&params.text_document.uri);
+                    self.prune();
                     self.publish(&params.text_document.uri)?;
                 }
             }
@@ -299,6 +301,13 @@ impl Server {
             self.pending.remove(&hash);
         }
         Ok(())
+    }
+
+    /// Forgets the verdicts for paragraphs that no open document holds.
+    fn prune(&mut self) {
+        let held: HashSet<u64> =
+            self.documents.values().flat_map(|d| d.paragraphs.iter().copied()).collect();
+        self.verdicts.retain(|hash, _| held.contains(hash));
     }
 
     fn record(&mut self, hash: u64, result: Result<Vec<Verdict>, JudgeError>) -> Result<(), Error> {
@@ -669,6 +678,49 @@ mod tests {
         let second = client.next(LogMessage::METHOD);
         liquid.join().unwrap();
         assert_eq!(first["message"], second["message"]);
+        client.stop();
+    }
+
+    fn change(client: &Client, version: i32, text: &str) {
+        let changed = json!({
+            "textDocument": { "uri": "file:///draft.md", "version": version },
+            "contentChanges": [{ "text": text }],
+        });
+        client.notify(DidChangeTextDocument::METHOD, changed);
+    }
+
+    #[test]
+    fn a_close_forgets_the_verdicts_of_its_paragraphs() {
+        let (base, liquid) = serve_once(200, answering(0.9));
+        let client = Client::start(Ok(stub_client(&base, "key")));
+        let text = "The release was delayed by the team.";
+        client.open(text);
+        client.next(PublishDiagnostics::METHOD);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)).len(), judge::QUESTIONS.len());
+        liquid.join().unwrap();
+        let closed = json!({ "textDocument": { "uri": "file:///draft.md" } });
+        client.notify(DidCloseTextDocument::METHOD, closed);
+        client.next(PublishDiagnostics::METHOD);
+        client.open(text);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), Vec::<String>::new());
+        client.stop();
+    }
+
+    #[test]
+    fn a_save_forgets_the_verdicts_of_paragraphs_that_are_gone() {
+        let (base, liquid) = serve_once(200, answering(0.9));
+        let client = Client::start(Ok(stub_client(&base, "key")));
+        let text = "The release was delayed by the team.";
+        client.open(text);
+        client.next(PublishDiagnostics::METHOD);
+        client.next(PublishDiagnostics::METHOD);
+        liquid.join().unwrap();
+        change(&client, 2, "Something else was written here today.");
+        client.next(PublishDiagnostics::METHOD);
+        let saved = json!({ "textDocument": { "uri": "file:///draft.md" } });
+        client.notify(DidSaveTextDocument::METHOD, saved);
+        change(&client, 3, text);
+        assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), Vec::<String>::new());
         client.stop();
     }
 
