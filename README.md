@@ -35,7 +35,15 @@ plainly skips fenced and indented code blocks, inline code, URLs, Markdown headi
 | `LIQUID_API_KEY_COMMAND` | None | A shell command that prints a bearer token. plainly runs it before every request, so a short-lived token stays fresh. |
 | `LIQUID_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` | The full URL of the System One decisions endpoint, such as an LLM gateway's route. It must use `https`, except for a loopback host such as `127.0.0.1`, `::1` or `localhost`. |
 
-Set one of `LIQUID_API_KEY` or `LIQUID_API_KEY_COMMAND`. With neither, or with both, only the code rules run, and plainly logs why.
+Set one of `LIQUID_API_KEY` or `LIQUID_API_KEY_COMMAND`. With neither, or with both, only the code rules run, and plainly logs why. A key sends your prose to Liquid, so read [Privacy](#privacy) first.
+
+## Privacy
+
+With a key set, plainly sends prose to the decisions endpoint as soon as a document opens, and again on each save. This applies to every file the editor gives plainly, including git commit messages and jj descriptions.
+
+plainly sends each paragraph exactly as you wrote it. It does not mask the paragraph first, so inline code, URLs and link targets in the paragraph leave your machine too. Code blocks, headings, tables, front matter and git or jj comment lines are not paragraphs, so plainly does not send them.
+
+To keep a document on your machine, unset both key variables. Only the code rules run then, and they make no network requests.
 
 plainly never logs the text it sends. Its error messages name the failure, not the request or the reply. When the key command fails, the message quotes the first line of its stderr.
 
