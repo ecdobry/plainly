@@ -1,6 +1,6 @@
 [package]
 name = "plainly"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Language server that checks prose against plain-language rules"
