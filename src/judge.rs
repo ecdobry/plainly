@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use lsp_types::DiagnosticSeverity;
@@ -12,11 +13,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MODEL: &str = "d1-ultra";
-const SYSTEM_ONE_PATH: &str = "/decisions/v1/systemone";
-const DEFAULT_BASE_URL: &str = "https://api.liquid.ai";
+const DEFAULT_URL: &str = "https://api.liquid.ai/decisions/v1/systemone";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLEAR: &str = "clear";
 const VIOLATION: &str = "violation";
+/// Enough of a failed key command's stderr to name the problem, and no more.
+const REASON_CHARS: usize = 200;
 
 /// A paragraph needs this many words before it is worth a request.
 pub const MIN_WORDS: usize = 4;
@@ -86,6 +88,7 @@ pub fn severity(probability: f64) -> Option<DiagnosticSeverity> {
 /// can echo the paragraph.
 #[derive(Debug, PartialEq)]
 pub enum JudgeError {
+    KeyCommand(String),
     Transport(String),
     Status(u16),
     Unreadable,
@@ -95,12 +98,15 @@ pub enum JudgeError {
 impl fmt::Display for JudgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::KeyCommand(detail) => {
+                write!(f, "LIQUID_API_KEY_COMMAND failed ({detail}); run it in a shell to fix it")
+            }
             Self::Transport(kind) => {
-                write!(f, "Liquid request failed ({kind}); check LIQUID_BASE_URL")
+                write!(f, "Liquid request failed ({kind}); check LIQUID_DECISIONS_URL")
             }
-            Self::Status(401 | 403) => {
-                f.write_str("Liquid refused LIQUID_API_KEY; replace the key")
-            }
+            Self::Status(401 | 403) => f.write_str(
+                "Liquid refused the key; check LIQUID_API_KEY or LIQUID_API_KEY_COMMAND",
+            ),
             Self::Status(429) => f.write_str("Liquid rate-limited the request; save again later"),
             Self::Status(status) => write!(f, "Liquid answered HTTP {status}"),
             Self::Unreadable => f.write_str("Liquid sent a reply plainly cannot read"),
@@ -121,23 +127,89 @@ struct Answer {
     probabilities: HashMap<String, f64>,
 }
 
+/// Where the bearer token for each request comes from.
+pub(crate) enum Key {
+    Fixed(String),
+    /// A shell command that prints the token. It runs before every request, so a short-lived
+    /// token never goes stale.
+    Command(String),
+}
+
+impl Key {
+    fn token(&self) -> Result<String, JudgeError> {
+        match self {
+            Self::Fixed(key) => Ok(key.clone()),
+            Self::Command(command) => run_key_command(command),
+        }
+    }
+}
+
+fn run_key_command(command: &str) -> Result<String, JudgeError> {
+    let output = Command::new("sh")
+        .args(["-c", command])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| JudgeError::KeyCommand(format!("cannot start sh: {e}")))?;
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() && !token.is_empty() {
+        return Ok(token);
+    }
+    let reason: String = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("no message")
+        .chars()
+        .take(REASON_CHARS)
+        .collect();
+    let outcome = match output.status.code() {
+        Some(0) => "printed no token".to_string(),
+        Some(code) => format!("exited with status {code}"),
+        None => "stopped by a signal".to_string(),
+    };
+    Err(JudgeError::KeyCommand(format!("{outcome}: {reason}")))
+}
+
 /// A client for Liquid's System One decision endpoint.
 pub struct Liquid {
     agent: ureq::Agent,
     url: String,
-    key: String,
+    key: Key,
 }
 
 impl Liquid {
-    /// Reads `LIQUID_API_KEY` and `LIQUID_BASE_URL`. Returns `None` when the key is unset or
-    /// empty, which turns the judgment rules off.
-    pub fn from_env() -> Option<Self> {
-        let key = std::env::var("LIQUID_API_KEY").ok().filter(|k| !k.is_empty())?;
-        let base = std::env::var("LIQUID_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into());
-        Some(Self::new(&base, key))
+    /// Builds a client from `LIQUID_DECISIONS_URL` and one of `LIQUID_API_KEY` or
+    /// `LIQUID_API_KEY_COMMAND`. An empty variable counts as unset. The error says why the
+    /// judgment rules are off and how to turn them on.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     }
 
-    pub(crate) fn new(base: &str, key: String) -> Self {
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let key = match (var("LIQUID_API_KEY"), var("LIQUID_API_KEY_COMMAND")) {
+            (Some(key), None) => Key::Fixed(key),
+            (None, Some(command)) => Key::Command(command),
+            (Some(_), Some(_)) => {
+                return Err("LIQUID_API_KEY and LIQUID_API_KEY_COMMAND are both set, so \
+                            judgment rules are off. Unset one and restart the server."
+                    .into());
+            }
+            (None, None) => {
+                return Err("Neither LIQUID_API_KEY nor LIQUID_API_KEY_COMMAND is set, so \
+                            judgment rules are off. Set one and restart the server."
+                    .into());
+            }
+        };
+        let url = var("LIQUID_DECISIONS_URL").unwrap_or_else(|| DEFAULT_URL.into());
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(format!(
+                "LIQUID_DECISIONS_URL is {url:?}, not an http or https URL, so judgment rules \
+                 are off. Fix it and restart the server."
+            ));
+        }
+        Ok(Self::new(url, key))
+    }
+
+    pub(crate) fn new(url: String, key: Key) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // A followed redirect would post the paragraph again, to a host nobody configured.
@@ -145,16 +217,16 @@ impl Liquid {
             .timeout_global(Some(TIMEOUT))
             .build()
             .into();
-        let url = format!("{}{SYSTEM_ONE_PATH}", base.trim_end_matches('/'));
         Self { agent, url, key }
     }
 
     /// Asks every question in [`QUESTIONS`] about one paragraph.
     pub fn judge(&self, paragraph: &str) -> Result<Vec<Verdict>, JudgeError> {
+        let token = self.key.token()?;
         let mut response = self
             .agent
             .post(&self.url)
-            .header("Authorization", format!("Bearer {}", self.key))
+            .header("Authorization", format!("Bearer {token}"))
             .send_json(request(paragraph))
             .map_err(|e| JudgeError::Transport(transport_kind(&e)))?;
         let status = response.status().as_u16();
@@ -208,12 +280,12 @@ fn verdicts(reply: &Reply) -> Result<Vec<Verdict>, JudgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{answering, refusing, serve_once};
+    use crate::testing::{answering, refusing, serve_once, stub_client};
 
     #[test]
     fn a_judgment_posts_every_question_and_reads_the_violation_probability() {
         let (base, server) = serve_once(200, answering(0.9));
-        let verdicts = Liquid::new(&base, "key".into()).judge("It was decided.").unwrap();
+        let verdicts = stub_client(&base, "key").judge("It was decided.").unwrap();
         let (head, sent) = server.join().unwrap();
 
         assert!(head.starts_with("POST /decisions/v1/systemone HTTP/1.1\r\n"));
@@ -227,17 +299,70 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_slash_on_the_base_url_does_not_double_the_path() {
+    fn the_decisions_url_is_used_as_given() {
         let (base, server) = serve_once(200, answering(0.1));
-        Liquid::new(&format!("{base}/"), "key".into()).judge("Text.").unwrap();
-        assert!(server.join().unwrap().0.starts_with("POST /decisions/v1/systemone "));
+        let url = format!("{base}/gateway/liquid/decide");
+        Liquid::new(url, Key::Fixed("key".into())).judge("Text.").unwrap();
+        assert!(server.join().unwrap().0.starts_with("POST /gateway/liquid/decide HTTP/1.1"));
+    }
+
+    #[test]
+    fn a_key_command_runs_for_each_request_and_its_output_is_the_token() {
+        let (base, server) = serve_once(200, answering(0.1));
+        let key = Key::Command("printf ' fresh-token\\n'".into());
+        Liquid::new(format!("{base}/d"), key).judge("Text.").unwrap();
+        let head = server.join().unwrap().0.to_lowercase();
+        assert!(head.contains("authorization: bearer fresh-token\r\n"), "{head}");
+    }
+
+    #[test]
+    fn a_failing_key_command_stops_the_request_and_reports_its_stderr() {
+        let key = Key::Command("echo; echo 'not signed in; run login' >&2; exit 3".into());
+        let error = Liquid::new(refusing(), key).judge("Text.").unwrap_err();
+        let expected = "exited with status 3: not signed in; run login";
+        assert_eq!(error, JudgeError::KeyCommand(expected.into()));
+        assert!(error.to_string().contains("run it in a shell"));
+    }
+
+    #[test]
+    fn a_key_command_that_prints_nothing_fails() {
+        let error = Liquid::new(refusing(), Key::Command("true".into())).judge("Text.");
+        assert_eq!(error, Err(JudgeError::KeyCommand("printed no token: no message".into())));
+    }
+
+    fn config_error(vars: &[(&str, &str)]) -> String {
+        let lookup = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+        Liquid::from_vars(lookup).err().expect("a configuration error")
+    }
+
+    #[test]
+    fn configuration_needs_exactly_one_key_source_and_an_http_url() {
+        assert!(config_error(&[]).starts_with("Neither LIQUID_API_KEY nor"));
+        let both = [("LIQUID_API_KEY", "k"), ("LIQUID_API_KEY_COMMAND", "c")];
+        assert!(config_error(&both).contains("both set"));
+        let bad_url = [("LIQUID_API_KEY", "k"), ("LIQUID_DECISIONS_URL", "llm.example/decide")];
+        assert!(config_error(&bad_url).starts_with("LIQUID_DECISIONS_URL is \"llm.example"));
+    }
+
+    #[test]
+    fn a_key_command_and_a_url_configure_the_client() {
+        let vars = |name: &str| match name {
+            "LIQUID_API_KEY_COMMAND" => Some("token-helper print".to_string()),
+            "LIQUID_DECISIONS_URL" => Some("https://llm.example/decisions/v1/systemone".into()),
+            _ => None,
+        };
+        let client = Liquid::from_vars(vars).expect("a client");
+        assert_eq!(client.url, "https://llm.example/decisions/v1/systemone");
+        assert!(matches!(client.key, Key::Command(ref c) if c == "token-helper print"));
+        let default = Liquid::from_vars(|n| (n == "LIQUID_API_KEY").then(|| "k".into()));
+        assert_eq!(default.expect("a client").url, DEFAULT_URL);
     }
 
     #[test]
     fn an_error_status_is_reported_without_the_body() {
         let marker = "PARAGRAPH-TEXT-MARKER";
         let (base, server) = serve_once(401, json!({ "error": { "message": marker } }).to_string());
-        let error = Liquid::new(&base, "bad".into()).judge(marker).unwrap_err();
+        let error = stub_client(&base, "bad").judge(marker).unwrap_err();
         server.join().unwrap();
         assert_eq!(error, JudgeError::Status(401));
         assert!(!error.to_string().contains(marker));
@@ -247,7 +372,7 @@ mod tests {
     #[test]
     fn a_reply_that_is_not_json_is_unreadable() {
         let (base, server) = serve_once(200, "not json".into());
-        assert_eq!(Liquid::new(&base, "key".into()).judge("Text."), Err(JudgeError::Unreadable));
+        assert_eq!(stub_client(&base, "key").judge("Text."), Err(JudgeError::Unreadable));
         server.join().unwrap();
     }
 
@@ -276,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_refused_connection_is_a_transport_error() {
-        let error = Liquid::new(&refusing(), "key".into()).judge("Text.").unwrap_err();
+        let error = stub_client(&refusing(), "key").judge("Text.").unwrap_err();
         assert!(matches!(error, JudgeError::Transport(_)), "{error:?}");
     }
 

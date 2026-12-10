@@ -6,7 +6,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::judge::QUESTIONS;
+use crate::judge::{Key, Liquid, QUESTIONS};
 
 /// Serves one HTTP request with `status` and `body`. Returns the base URL and a handle that
 /// yields the request line and headers, and the JSON body, the server received.
@@ -61,4 +61,9 @@ pub fn answering(probability: f64) -> String {
 pub fn refusing() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// A client for the stub at `base`, with a fixed key.
+pub fn stub_client(base: &str, key: &str) -> Liquid {
+    Liquid::new(format!("{base}/decisions/v1/systemone"), Key::Fixed(key.into()))
 }

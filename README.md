@@ -31,16 +31,20 @@ plainly skips code blocks, inline code, URLs, Markdown headings and tables, fron
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LIQUID_API_KEY` | None | Turns the judgment rules on. Without it, only the code rules run. |
-| `LIQUID_BASE_URL` | `https://api.liquid.ai` | Sends requests to another host, such as an LLM gateway. |
+| `LIQUID_API_KEY` | None | A fixed bearer token for the decisions endpoint. |
+| `LIQUID_API_KEY_COMMAND` | None | A shell command that prints a bearer token. plainly runs it before every request, so a short-lived token stays fresh. |
+| `LIQUID_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` | The full URL of the System One decisions endpoint, such as an LLM gateway's route. |
 
-plainly never logs the text it sends. Its error messages name the failure, not the request or the reply.
+Set one of `LIQUID_API_KEY` or `LIQUID_API_KEY_COMMAND`. With neither, or with both, only the code rules run, and plainly logs why.
+
+plainly never logs the text it sends. Its error messages name the failure, not the request or the reply. When the key command fails, the message quotes the first line of its stderr.
 
 ## Helix
 
 ```toml
 [language-server.plainly]
 command = "plainly"
+environment = { LIQUID_API_KEY_COMMAND = "pass show liquid/api-key" }
 
 [[language]]
 name = "markdown"

@@ -53,19 +53,19 @@ struct Server {
     last_error: Option<String>,
 }
 
-/// Runs the server over `connection` until the client shuts it down. Without `liquid`, only
-/// the code rules run.
-pub fn run(connection: Connection, liquid: Option<Liquid>) -> Result<(), Error> {
+/// Runs the server over `connection` until the client shuts it down. When `liquid` is an
+/// error, only the code rules run, and the server logs the error once.
+pub fn run(connection: Connection, liquid: Result<Liquid, String>) -> Result<(), Error> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = Encoding::negotiate(&params);
     connection.initialize_finish(id, serde_json::to_value(initialize_result(encoding))?)?;
-    let (jobs, done) = match liquid {
-        Some(liquid) => {
+    let (jobs, done, disabled) = match liquid {
+        Ok(liquid) => {
             let (jobs, done) = spawn_judge(liquid);
-            (Some(jobs), done)
+            (Some(jobs), done, None)
         }
-        None => (None, never()),
+        Err(reason) => (None, never(), Some(reason)),
     };
     let mut server = Server {
         connection,
@@ -76,11 +76,8 @@ pub fn run(connection: Connection, liquid: Option<Liquid>) -> Result<(), Error> 
         jobs,
         last_error: None,
     };
-    if server.jobs.is_none() {
-        server.log(
-            MessageType::WARNING,
-            "LIQUID_API_KEY is unset, so judgment rules are off. Set it and restart the server.",
-        );
+    if let Some(reason) = disabled {
+        server.log(MessageType::WARNING, &format!("plainly: {reason}"));
     }
     server.serve(&done)
 }
@@ -388,13 +385,15 @@ fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{answering, refusing, serve_once};
+    use crate::testing::{answering, refusing, serve_once, stub_client};
     use lsp_types::{
         ClientCapabilities, DidOpenTextDocumentParams, GeneralClientCapabilities,
         PositionEncodingKind, TextDocumentIdentifier, TextDocumentItem,
     };
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    const OFF: &str = "judgment rules are off for this test";
 
     struct Client {
         connection: Connection,
@@ -403,7 +402,7 @@ mod tests {
     }
 
     impl Client {
-        fn start(liquid: Option<Liquid>) -> Self {
+        fn start(liquid: Result<Liquid, String>) -> Self {
             let (server, connection) = Connection::memory();
             let server = thread::spawn(move || run(server, liquid));
             let mut client = Self { connection, server, next_id: 0 };
@@ -477,10 +476,10 @@ mod tests {
     }
 
     #[test]
-    fn without_a_key_the_server_warns_and_publishes_code_findings() {
-        let client = Client::start(None);
+    fn without_liquid_the_server_logs_why_and_publishes_code_findings() {
+        let client = Client::start(Err(OFF.into()));
         let log = client.next(LogMessage::METHOD);
-        assert!(log["message"].as_str().unwrap().contains("LIQUID_API_KEY"));
+        assert_eq!(log["message"], format!("plainly: {OFF}"));
         client.open("Ship on 10-09. It is really fast.");
         let published = client.next(PublishDiagnostics::METHOD);
         assert_eq!(codes(&published), ["numeric-date", "filler-word"]);
@@ -493,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_change_republishes_and_a_close_clears() {
-        let client = Client::start(None);
+        let client = Client::start(Err(OFF.into()));
         client.open("It is really fast.");
         assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), ["filler-word"]);
         let changed = json!({
@@ -512,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_code_action_applies_the_fix_for_the_finding_under_the_cursor() {
-        let mut client = Client::start(None);
+        let mut client = Client::start(Err(OFF.into()));
         client.open("Ship on 10-09.");
         client.next(PublishDiagnostics::METHOD);
         let params = json!({
@@ -532,7 +531,7 @@ mod tests {
     #[test]
     fn verdicts_arrive_as_paragraph_diagnostics_after_the_code_findings() {
         let (base, liquid) = serve_once(200, answering(0.9));
-        let client = Client::start(Some(Liquid::new(&base, "key".into())));
+        let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
         client.open(text);
         assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), Vec::<String>::new());
@@ -550,7 +549,7 @@ mod tests {
     #[test]
     fn a_short_paragraph_is_not_sent_for_judgment() {
         let (base, _liquid) = serve_once(200, answering(0.9));
-        let client = Client::start(Some(Liquid::new(&base, "key".into())));
+        let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("Too short.");
         client.next(PublishDiagnostics::METHOD);
         assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
@@ -560,7 +559,7 @@ mod tests {
     #[test]
     fn a_saved_paragraph_that_has_a_verdict_is_not_judged_again() {
         let (base, liquid) = serve_once(200, answering(0.9));
-        let client = Client::start(Some(Liquid::new(&base, "key".into())));
+        let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("The release was delayed by the team.");
         client.next(PublishDiagnostics::METHOD);
         client.next(PublishDiagnostics::METHOD);
@@ -574,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_same_failure_for_many_paragraphs_is_logged_once() {
-        let client = Client::start(Some(Liquid::new(&refusing(), "key".into())));
+        let client = Client::start(Ok(stub_client(&refusing(), "key")));
         client.open("The first paragraph was written badly.\n\nThe second one was written badly.");
         client.next(PublishDiagnostics::METHOD);
         client.next(LogMessage::METHOD);
@@ -585,18 +584,18 @@ mod tests {
     #[test]
     fn a_failed_judgment_is_logged_once_and_names_the_fix() {
         let (base, liquid) = serve_once(401, "{}".into());
-        let client = Client::start(Some(Liquid::new(&base, "bad".into())));
+        let client = Client::start(Ok(stub_client(&base, "bad")));
         client.open("The release was delayed by the team.");
         let log = client.next(LogMessage::METHOD);
         liquid.join().unwrap();
         assert_eq!(log["type"], 1);
-        assert!(log["message"].as_str().unwrap().contains("replace the key"));
+        assert!(log["message"].as_str().unwrap().contains("check LIQUID_API_KEY"));
         client.stop();
     }
 
     #[test]
     fn an_unknown_request_gets_method_not_found() {
-        let mut client = Client::start(None);
+        let mut client = Client::start(Err(OFF.into()));
         client.next_id += 1;
         let request = Request::new(client.next_id.into(), "textDocument/hover".into(), json!({}));
         client.connection.sender.send(request.into()).unwrap();
