@@ -95,6 +95,14 @@ pub enum JudgeError {
     Undecided(&'static str),
 }
 
+impl JudgeError {
+    /// Whether every other request would fail the same way: the key, the network or the rate
+    /// limit is at fault, not this paragraph.
+    pub fn fails_every_request(&self) -> bool {
+        matches!(self, Self::KeyCommand(_) | Self::Transport(_) | Self::Status(401 | 403 | 429))
+    }
+}
+
 impl fmt::Display for JudgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -448,6 +456,20 @@ mod tests {
     fn a_refused_connection_is_a_transport_error() {
         let error = stub_client(&refusing(), "key").judge("Text.").unwrap_err();
         assert!(matches!(error, JudgeError::Transport(_)), "{error:?}");
+    }
+
+    #[test]
+    fn only_key_network_and_rate_limit_failures_fail_every_request() {
+        let shared = [
+            JudgeError::KeyCommand(String::new()),
+            JudgeError::Transport(String::new()),
+            JudgeError::Status(401),
+            JudgeError::Status(403),
+            JudgeError::Status(429),
+        ];
+        assert!(shared.iter().all(JudgeError::fails_every_request));
+        let own = [JudgeError::Status(500), JudgeError::Unreadable, JudgeError::Undecided("x")];
+        assert!(!own.iter().any(JudgeError::fails_every_request));
     }
 
     #[test]

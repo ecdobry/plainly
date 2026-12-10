@@ -5,7 +5,7 @@
 //! request, on a worker thread. Verdicts are cached by the paragraph's text, so a paragraph is
 //! judged again only after it changes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::thread;
 
@@ -39,17 +39,47 @@ struct Document {
     text: String,
     language: Language,
     version: i32,
+    /// The fingerprint of every prose block in `text`.
+    paragraphs: HashSet<u64>,
 }
 
+impl Document {
+    fn new(text: String, language: Language, version: i32) -> Self {
+        let paragraphs = fingerprints(&text, language);
+        Self { text, language, version, paragraphs }
+    }
+
+    fn replace(&mut self, text: String, version: i32) {
+        self.paragraphs = fingerprints(&text, self.language);
+        self.text = text;
+        self.version = version;
+    }
+}
+
+fn fingerprints(text: &str, language: Language) -> HashSet<u64> {
+    let prose = text::prose(text, language);
+    prose.blocks.into_iter().map(|block| fingerprint(&text[block])).collect()
+}
+
+type Job = (u64, String);
 type Judged = (u64, Result<Vec<Verdict>, JudgeError>);
+
+/// The paragraphs waiting for judgment. The server sends the worker one job at a time, so it
+/// can drop a job whose paragraph has gone, or every job after a failure they would all share.
+struct Queue {
+    worker: Sender<Job>,
+    waiting: VecDeque<Job>,
+    busy: bool,
+}
 
 struct Server {
     connection: Connection,
     encoding: Encoding,
     documents: HashMap<Uri, Document>,
     verdicts: HashMap<u64, Vec<Verdict>>,
+    /// Paragraphs that are waiting or in flight, so none is queued twice.
     pending: HashSet<u64>,
-    jobs: Option<Sender<(u64, String)>>,
+    queue: Option<Queue>,
     last_error: Option<String>,
 }
 
@@ -60,10 +90,10 @@ pub fn run(connection: Connection, liquid: Result<Liquid, String>) -> Result<(),
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = Encoding::negotiate(&params);
     connection.initialize_finish(id, serde_json::to_value(initialize_result(encoding))?)?;
-    let (jobs, done, disabled) = match liquid {
+    let (queue, done, disabled) = match liquid {
         Ok(liquid) => {
-            let (jobs, done) = spawn_judge(liquid);
-            (Some(jobs), done, None)
+            let (worker, done) = spawn_judge(liquid);
+            (Some(Queue { worker, waiting: VecDeque::new(), busy: false }), done, None)
         }
         Err(reason) => (None, never(), Some(reason)),
     };
@@ -73,7 +103,7 @@ pub fn run(connection: Connection, liquid: Result<Liquid, String>) -> Result<(),
         documents: HashMap::new(),
         verdicts: HashMap::new(),
         pending: HashSet::new(),
-        jobs,
+        queue,
         last_error: None,
     };
     if let Some(reason) = disabled {
@@ -103,9 +133,9 @@ fn initialize_result(encoding: Encoding) -> InitializeResult {
     }
 }
 
-/// Starts the thread that sends paragraphs to Liquid one at a time.
-fn spawn_judge(liquid: Liquid) -> (Sender<(u64, String)>, Receiver<Judged>) {
-    let (jobs, queue) = unbounded::<(u64, String)>();
+/// Starts the thread that sends paragraphs to Liquid.
+fn spawn_judge(liquid: Liquid) -> (Sender<Job>, Receiver<Judged>) {
+    let (jobs, queue) = unbounded::<Job>();
     let (finished, done) = unbounded();
     thread::spawn(move || {
         for (hash, paragraph) in queue {
@@ -183,7 +213,7 @@ impl Server {
                 };
                 let item = params.text_document;
                 let language = Language::from_id(&item.language_id);
-                let document = Document { text: item.text, language, version: item.version };
+                let document = Document::new(item.text, language, item.version);
                 self.documents.insert(item.uri.clone(), document);
                 self.publish(&item.uri)?;
                 self.judge(&item.uri)?;
@@ -198,8 +228,7 @@ impl Server {
                 if let (Some(document), Some(change)) =
                     (self.documents.get_mut(&uri), params.content_changes.pop())
                 {
-                    document.text = change.text;
-                    document.version = params.text_document.version;
+                    document.replace(change.text, params.text_document.version);
                 }
                 self.publish(&uri)?;
             }
@@ -235,7 +264,7 @@ impl Server {
 
     /// Queues every paragraph of a document that has no verdict yet.
     fn judge(&mut self, uri: &Uri) -> Result<(), Error> {
-        let (Some(jobs), Some(document)) = (&self.jobs, self.documents.get(uri)) else {
+        let (Some(queue), Some(document)) = (&mut self.queue, self.documents.get(uri)) else {
             return Ok(());
         };
         let prose = text::prose(&document.text, document.language);
@@ -246,14 +275,43 @@ impl Server {
             let paragraph = &document.text[block];
             let hash = fingerprint(paragraph);
             if !self.verdicts.contains_key(&hash) && self.pending.insert(hash) {
-                jobs.send((hash, paragraph.to_string()))?;
+                queue.waiting.push_back((hash, paragraph.to_string()));
             }
+        }
+        self.dispatch()
+    }
+
+    /// Sends the worker the next waiting paragraph that an open document still holds, unless a
+    /// request is already in flight.
+    fn dispatch(&mut self) -> Result<(), Error> {
+        let Some(queue) = &mut self.queue else {
+            return Ok(());
+        };
+        if queue.busy {
+            return Ok(());
+        }
+        while let Some((hash, paragraph)) = queue.waiting.pop_front() {
+            if self.documents.values().any(|d| d.paragraphs.contains(&hash)) {
+                queue.worker.send((hash, paragraph))?;
+                queue.busy = true;
+                break;
+            }
+            self.pending.remove(&hash);
         }
         Ok(())
     }
 
     fn record(&mut self, hash: u64, result: Result<Vec<Verdict>, JudgeError>) -> Result<(), Error> {
         self.pending.remove(&hash);
+        if let Some(queue) = &mut self.queue {
+            queue.busy = false;
+            // The next request would fail the same way, so the rest wait for the next save.
+            if result.as_ref().is_err_and(JudgeError::fails_every_request) {
+                for (hash, _) in queue.waiting.drain(..) {
+                    self.pending.remove(&hash);
+                }
+            }
+        }
         match result {
             Ok(verdicts) => {
                 self.last_error = None;
@@ -272,7 +330,7 @@ impl Server {
                 }
             }
         }
-        Ok(())
+        self.dispatch()
     }
 
     fn publish(&self, uri: &Uri) -> Result<(), Error> {
@@ -387,6 +445,7 @@ fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::judge::Key;
     use crate::testing::{answering, refusing, serve, serve_once, stub_client};
     use lsp_types::{
         ClientCapabilities, DidOpenTextDocumentParams, GeneralClientCapabilities,
@@ -602,14 +661,46 @@ mod tests {
 
     #[test]
     fn a_failure_that_returns_after_a_success_is_logged_again() {
-        let replies = vec![(401, "{}".into()), (200, answering(0.1)), (401, "{}".into())];
+        let replies = vec![(500, "{}".into()), (200, answering(0.1)), (500, "{}".into())];
         let (base, liquid) = serve(replies);
         let client = Client::start(Ok(stub_client(&base, "key")));
-        client.open("The first paragraph was written.\n\nThe second paragraph was written.\n\nThe third paragraph was written.");
+        client.open(THREE_PARAGRAPHS);
         let first = client.next(LogMessage::METHOD);
         let second = client.next(LogMessage::METHOD);
         liquid.join().unwrap();
         assert_eq!(first["message"], second["message"]);
+        client.stop();
+    }
+
+    const THREE_PARAGRAPHS: &str = "The first paragraph was written.\n\n\
+                                    The second paragraph was written.\n\n\
+                                    The third paragraph was written.";
+
+    #[test]
+    fn a_failure_that_every_request_would_share_drops_the_waiting_paragraphs() {
+        let (base, liquid) = serve(vec![(401, "{}".into())]);
+        let client = Client::start(Ok(stub_client(&base, "bad")));
+        client.open(THREE_PARAGRAPHS);
+        client.next(PublishDiagnostics::METHOD);
+        client.next(LogMessage::METHOD);
+        liquid.join().unwrap();
+        // The stub no longer listens, so a second request would fail and log a new error.
+        assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
+        client.stop();
+    }
+
+    #[test]
+    fn a_waiting_paragraph_whose_document_closed_is_not_sent() {
+        let (base, liquid) = serve(vec![(200, answering(0.1))]);
+        let slow_key = Key::Command("sleep 0.5; echo key".into());
+        let client = Client::start(Ok(Liquid::new(format!("{base}/d"), slow_key)));
+        client.open(THREE_PARAGRAPHS);
+        client.next(PublishDiagnostics::METHOD);
+        let closed = json!({ "textDocument": { "uri": "file:///draft.md" } });
+        client.notify(DidCloseTextDocument::METHOD, closed);
+        client.next(PublishDiagnostics::METHOD);
+        liquid.join().unwrap();
+        assert!(client.connection.receiver.recv_timeout(Duration::from_secs(1)).is_err());
         client.stop();
     }
 
