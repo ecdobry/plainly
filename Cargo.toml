@@ -2,6 +2,10 @@
 name = "plainly"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Language server that checks prose against plain-language rules"
+license = "MIT"
+repository = "https://github.com/ecdobry/plainly"
 
 [dependencies]
 crossbeam-channel = "0.5.17"
