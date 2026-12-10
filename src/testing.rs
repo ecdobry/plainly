@@ -11,35 +11,45 @@ use crate::judge::{Key, Liquid, QUESTIONS};
 /// Serves one HTTP request with `status` and `body`. Returns the base URL and a handle that
 /// yields the request line and headers, and the JSON body, the server received.
 pub fn serve_once(status: u16, body: String) -> (String, thread::JoinHandle<(String, Value)>) {
+    let (base, handle) = serve(vec![(status, body)]);
+    (base, thread::spawn(move || handle.join().unwrap().remove(0)))
+}
+
+/// Serves one request for each `(status, body)` reply, in order, then stops listening.
+pub fn serve(replies: Vec<(u16, String)>) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut head = String::new();
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-            head.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let mut sent = vec![0; length];
-        reader.read_exact(&mut sent).unwrap();
-        let reply = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-             connection: close\r\n\r\n{body}",
-            body.len()
-        );
-        (&stream).write_all(reply.as_bytes()).unwrap();
-        (head, serde_json::from_slice(&sent).unwrap())
+        replies.into_iter().map(|(status, body)| answer(&listener, status, &body)).collect()
     });
     (base, handle)
+}
+
+fn answer(listener: &TcpListener, status: u16, body: &str) -> (String, Value) {
+    let (stream, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut head = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut sent = vec![0; length];
+    reader.read_exact(&mut sent).unwrap();
+    let reply = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    (&stream).write_all(reply.as_bytes()).unwrap();
+    (head, serde_json::from_slice(&sent).unwrap())
 }
 
 /// A System One reply that gives every question the same violation probability.

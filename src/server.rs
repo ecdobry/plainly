@@ -256,6 +256,7 @@ impl Server {
         self.pending.remove(&hash);
         match result {
             Ok(verdicts) => {
+                self.last_error = None;
                 self.verdicts.insert(hash, verdicts);
                 let uris: Vec<Uri> = self.documents.keys().cloned().collect();
                 for uri in &uris {
@@ -386,7 +387,7 @@ fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{answering, refusing, serve_once, stub_client};
+    use crate::testing::{answering, refusing, serve, serve_once, stub_client};
     use lsp_types::{
         ClientCapabilities, DidOpenTextDocumentParams, GeneralClientCapabilities,
         PositionEncodingKind, TextDocumentIdentifier, TextDocumentItem,
@@ -596,6 +597,19 @@ mod tests {
         client.next(PublishDiagnostics::METHOD);
         client.next(LogMessage::METHOD);
         assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
+        client.stop();
+    }
+
+    #[test]
+    fn a_failure_that_returns_after_a_success_is_logged_again() {
+        let replies = vec![(401, "{}".into()), (200, answering(0.1)), (401, "{}".into())];
+        let (base, liquid) = serve(replies);
+        let client = Client::start(Ok(stub_client(&base, "key")));
+        client.open("The first paragraph was written.\n\nThe second paragraph was written.\n\nThe third paragraph was written.");
+        let first = client.next(LogMessage::METHOD);
+        let second = client.next(LogMessage::METHOD);
+        liquid.join().unwrap();
+        assert_eq!(first["message"], second["message"]);
         client.stop();
     }
 
