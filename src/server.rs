@@ -26,7 +26,7 @@ use lsp_types::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::judge::{self, JudgeError, Liquid, Verdict};
+use crate::judge::{self, Endpoint, JudgeError, Verdict};
 use crate::position::{Encoding, LineIndex};
 use crate::rules;
 use crate::text::{self, Language};
@@ -83,16 +83,16 @@ struct Server {
     last_error: Option<String>,
 }
 
-/// Runs the server over `connection` until the client shuts it down. When `liquid` is an
+/// Runs the server over `connection` until the client shuts it down. When `endpoint` is an
 /// error, only the code rules run, and the server logs the error once.
-pub fn run(connection: Connection, liquid: Result<Liquid, String>) -> Result<(), Error> {
+pub fn run(connection: Connection, endpoint: Result<Endpoint, String>) -> Result<(), Error> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = Encoding::negotiate(&params);
     connection.initialize_finish(id, serde_json::to_value(initialize_result(encoding))?)?;
-    let (queue, done, disabled) = match liquid {
-        Ok(liquid) => {
-            let (worker, done) = spawn_judge(liquid);
+    let (queue, done, disabled) = match endpoint {
+        Ok(endpoint) => {
+            let (worker, done) = spawn_judge(endpoint);
             (Some(Queue { worker, waiting: VecDeque::new(), busy: false }), done, None)
         }
         Err(reason) => (None, never(), Some(reason)),
@@ -133,13 +133,13 @@ fn initialize_result(encoding: Encoding) -> InitializeResult {
     }
 }
 
-/// Starts the thread that sends paragraphs to Liquid.
-fn spawn_judge(liquid: Liquid) -> (Sender<Job>, Receiver<Judged>) {
+/// Starts the thread that sends paragraphs to the decisions endpoint.
+fn spawn_judge(endpoint: Endpoint) -> (Sender<Job>, Receiver<Judged>) {
     let (jobs, queue) = unbounded::<Job>();
     let (finished, done) = unbounded();
     thread::spawn(move || {
         for (hash, paragraph) in queue {
-            if finished.send((hash, liquid.judge(&paragraph))).is_err() {
+            if finished.send((hash, endpoint.judge(&paragraph))).is_err() {
                 break;
             }
         }
@@ -455,7 +455,7 @@ fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
 mod tests {
     use super::*;
     use crate::judge::Key;
-    use crate::testing::{answering, refusing, serve, serve_once, stub_client};
+    use crate::testing::{STUB_MODEL, answering, refusing, serve, serve_once, stub_client};
     use lsp_types::{
         ClientCapabilities, DidOpenTextDocumentParams, GeneralClientCapabilities,
         PositionEncodingKind, TextDocumentIdentifier, TextDocumentItem,
@@ -472,9 +472,9 @@ mod tests {
     }
 
     impl Client {
-        fn start(liquid: Result<Liquid, String>) -> Self {
+        fn start(endpoint: Result<Endpoint, String>) -> Self {
             let (server, connection) = Connection::memory();
-            let server = thread::spawn(move || run(server, liquid));
+            let server = thread::spawn(move || run(server, endpoint));
             let mut client = Self { connection, server, next_id: 0 };
             let capabilities = ClientCapabilities {
                 general: Some(GeneralClientCapabilities {
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn test_without_liquid_the_server_logs_why_and_publishes_code_findings() {
+    fn test_without_an_endpoint_the_server_logs_why_and_publishes_code_findings() {
         let client = Client::start(Err(OFF.into()));
         let log = client.next(LogMessage::METHOD);
         assert_eq!(log["message"], format!("plainly: {OFF}"));
@@ -617,13 +617,13 @@ mod tests {
 
     #[test]
     fn test_verdicts_arrive_as_paragraph_diagnostics_after_the_code_findings() {
-        let (base, liquid) = serve_once(200, answering(0.9));
+        let (base, stub) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
         client.open(text);
         assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)), Vec::<String>::new());
         let published = client.next(PublishDiagnostics::METHOD);
-        let (_, sent) = liquid.join().unwrap();
+        let (_, sent) = stub.join().unwrap();
         assert_eq!(sent["state"], text);
         let rules: Vec<&str> = judge::QUESTIONS.iter().map(|q| q.rule).collect();
         assert_eq!(codes(&published), rules);
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn test_a_short_paragraph_is_not_sent_for_judgment() {
-        let (base, _liquid) = serve_once(200, answering(0.9));
+        let (base, _stub) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("Too short.");
         client.next(PublishDiagnostics::METHOD);
@@ -645,12 +645,12 @@ mod tests {
 
     #[test]
     fn test_a_saved_paragraph_that_has_a_verdict_is_not_judged_again() {
-        let (base, liquid) = serve_once(200, answering(0.9));
+        let (base, stub) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         client.open("The release was delayed by the team.");
         client.next(PublishDiagnostics::METHOD);
         client.next(PublishDiagnostics::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         // The stub no longer listens, so a second request would fail and log an error.
         let saved = json!({ "textDocument": { "uri": "file:///draft.md" } });
         client.notify(DidSaveTextDocument::METHOD, saved);
@@ -671,12 +671,12 @@ mod tests {
     #[test]
     fn test_a_failure_that_returns_after_a_success_is_logged_again() {
         let replies = vec![(500, "{}".into()), (200, answering(0.1)), (500, "{}".into())];
-        let (base, liquid) = serve(replies);
+        let (base, stub) = serve(replies);
         let client = Client::start(Ok(stub_client(&base, "key")));
         client.open(THREE_PARAGRAPHS);
         let first = client.next(LogMessage::METHOD);
         let second = client.next(LogMessage::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         assert_eq!(first["message"], second["message"]);
         client.stop();
     }
@@ -691,13 +691,13 @@ mod tests {
 
     #[test]
     fn test_a_close_forgets_the_verdicts_of_its_paragraphs() {
-        let (base, liquid) = serve_once(200, answering(0.9));
+        let (base, stub) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
         client.open(text);
         client.next(PublishDiagnostics::METHOD);
         assert_eq!(codes(&client.next(PublishDiagnostics::METHOD)).len(), judge::QUESTIONS.len());
-        liquid.join().unwrap();
+        stub.join().unwrap();
         let closed = json!({ "textDocument": { "uri": "file:///draft.md" } });
         client.notify(DidCloseTextDocument::METHOD, closed);
         client.next(PublishDiagnostics::METHOD);
@@ -708,13 +708,13 @@ mod tests {
 
     #[test]
     fn test_a_save_forgets_the_verdicts_of_paragraphs_that_are_gone() {
-        let (base, liquid) = serve_once(200, answering(0.9));
+        let (base, stub) = serve_once(200, answering(0.9));
         let client = Client::start(Ok(stub_client(&base, "key")));
         let text = "The release was delayed by the team.";
         client.open(text);
         client.next(PublishDiagnostics::METHOD);
         client.next(PublishDiagnostics::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         change(&client, 2, "Something else was written here today.");
         client.next(PublishDiagnostics::METHOD);
         let saved = json!({ "textDocument": { "uri": "file:///draft.md" } });
@@ -730,12 +730,12 @@ mod tests {
 
     #[test]
     fn test_a_failure_that_every_request_would_share_drops_the_waiting_paragraphs() {
-        let (base, liquid) = serve(vec![(401, "{}".into())]);
+        let (base, stub) = serve(vec![(401, "{}".into())]);
         let client = Client::start(Ok(stub_client(&base, "bad")));
         client.open(THREE_PARAGRAPHS);
         client.next(PublishDiagnostics::METHOD);
         client.next(LogMessage::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         // The stub no longer listens, so a second request would fail and log a new error.
         assert!(client.connection.receiver.recv_timeout(Duration::from_millis(300)).is_err());
         client.stop();
@@ -743,28 +743,29 @@ mod tests {
 
     #[test]
     fn test_a_waiting_paragraph_whose_document_closed_is_not_sent() {
-        let (base, liquid) = serve(vec![(200, answering(0.1))]);
+        let (base, stub) = serve(vec![(200, answering(0.1))]);
         let slow_key = Key::Command("sleep 0.5; echo key".into());
-        let client = Client::start(Ok(Liquid::new(format!("{base}/d"), slow_key)));
+        let client =
+            Client::start(Ok(Endpoint::new(format!("{base}/d"), STUB_MODEL.into(), slow_key)));
         client.open(THREE_PARAGRAPHS);
         client.next(PublishDiagnostics::METHOD);
         let closed = json!({ "textDocument": { "uri": "file:///draft.md" } });
         client.notify(DidCloseTextDocument::METHOD, closed);
         client.next(PublishDiagnostics::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         assert!(client.connection.receiver.recv_timeout(Duration::from_secs(1)).is_err());
         client.stop();
     }
 
     #[test]
     fn test_a_failed_judgment_is_logged_once_and_names_the_fix() {
-        let (base, liquid) = serve_once(401, "{}".into());
+        let (base, stub) = serve_once(401, "{}".into());
         let client = Client::start(Ok(stub_client(&base, "bad")));
         client.open("The release was delayed by the team.");
         let log = client.next(LogMessage::METHOD);
-        liquid.join().unwrap();
+        stub.join().unwrap();
         assert_eq!(log["type"], 1);
-        assert!(log["message"].as_str().unwrap().contains("check LIQUID_API_KEY"));
+        assert!(log["message"].as_str().unwrap().contains("check PLAINLY_API_KEY"));
         client.stop();
     }
 

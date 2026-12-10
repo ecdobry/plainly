@@ -1,4 +1,5 @@
-//! A one-shot HTTP server on localhost that stands in for Liquid in tests.
+//! A one-shot HTTP server on localhost that stands in for a System One decisions endpoint in
+//! tests.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -6,7 +7,10 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-use crate::judge::{Key, Liquid, QUESTIONS};
+use crate::judge::{Endpoint, Key, QUESTIONS};
+
+/// The model name every stub client sends.
+pub const STUB_MODEL: &str = "stub-model";
 
 /// Serves one HTTP request with `status` and `body`. Returns the base URL and a handle that
 /// yields the request line and headers, and the JSON body, the server received.
@@ -74,6 +78,7 @@ pub fn refusing() -> String {
 }
 
 /// A client for the stub at `base`, with a fixed key.
-pub fn stub_client(base: &str, key: &str) -> Liquid {
-    Liquid::new(format!("{base}/decisions/v1/systemone"), Key::Fixed(key.into()))
+pub fn stub_client(base: &str, key: &str) -> Endpoint {
+    let url = format!("{base}/decisions/v1/systemone");
+    Endpoint::new(url, STUB_MODEL.into(), Key::Fixed(key.into()))
 }

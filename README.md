@@ -1,6 +1,6 @@
 # plainly
 
-plainly is a language server that checks prose against plain-language rules. Code checks the rules that need no judgment. [Liquid](https://www.liquid.ai)'s `d1-ultra` decision model judges the rest and gives a probability for each rule.
+plainly is a language server that checks prose against plain-language rules. Code checks the rules that need no judgment. A System One decision model judges the rest and gives a probability for each rule. You choose the endpoint and the model; see [Providers](#providers).
 
 It reads Markdown, git commit messages and jj descriptions.
 
@@ -44,7 +44,7 @@ Code rules run on every change:
 | `numeric-date` | `2026-10-09` as a warning. `10-09` as a hint, because it can be a range such as "10-15 minutes". | Writes `Oct 9, 2026` or `Oct 9`. Only the fix for the full date is preferred. |
 | `filler-word` | Words such as "really", "very" or "basically" | Deletes the word and a comma that goes with it. At the start of a sentence, it capitalizes the next word. |
 
-Judgment rules run when a document opens and when it is saved. plainly sends each paragraph of four or more words to Liquid once, and asks every judgment question in that one request:
+Judgment rules run when a document opens and when it is saved. plainly sends each paragraph of four or more words to a System One decision model once, and asks every judgment question in that one request:
 
 | Rule | Asks |
 |---|---|
@@ -61,21 +61,35 @@ plainly skips fenced and indented code blocks, inline code, URLs, Markdown headi
 
 ## Configuration
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `LIQUID_API_KEY` | None | A fixed bearer token for the decisions endpoint. |
-| `LIQUID_API_KEY_COMMAND` | None | A shell command that prints a bearer token. plainly runs it before every request, so a short-lived token stays fresh. |
-| `LIQUID_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` | The full URL of the System One decisions endpoint, such as an LLM gateway's route. It must use `https`, except for a loopback host such as `127.0.0.1`, `::1` or `localhost`. |
+The judgment rules need all of these variables. None has a default.
 
-Set one of `LIQUID_API_KEY` or `LIQUID_API_KEY_COMMAND`. With neither, or with both, only the code rules run, and plainly logs why. A key sends your prose to Liquid, so read [Privacy](#privacy) first.
+| Variable | Purpose |
+|---|---|
+| `PLAINLY_DECISIONS_URL` | The full URL of a System One decisions endpoint, such as a provider's API or an LLM gateway's route. It must use `https`, except for a loopback host such as `127.0.0.1`, `::1` or `localhost`. |
+| `PLAINLY_MODEL` | The decision model to ask. The endpoint must serve it. |
+| `PLAINLY_API_KEY` | A fixed bearer token for the endpoint. |
+| `PLAINLY_API_KEY_COMMAND` | A shell command that prints a bearer token. plainly runs it before every request, so a short-lived token stays fresh. |
+
+Set the URL, the model, and exactly one of `PLAINLY_API_KEY` or `PLAINLY_API_KEY_COMMAND`. If a variable is missing, or both key variables are set, only the code rules run, and plainly logs which variable to fix. The judgment rules send your prose to the endpoint, so read [Privacy](#privacy) first.
+
+## Providers
+
+Any endpoint that serves the System One decisions API works. For example, [Liquid](https://www.liquid.ai) serves it:
+
+| Variable | Value |
+|---|---|
+| `PLAINLY_DECISIONS_URL` | `https://api.liquid.ai/decisions/v1/systemone` |
+| `PLAINLY_MODEL` | `d1-ultra` |
+
+For another provider, take the URL and the model name from its documentation.
 
 ## Privacy
 
-With a key set, plainly sends prose to the decisions endpoint as soon as a document opens, and again on each save. This applies to every file the editor gives plainly, including git commit messages and jj descriptions.
+When the judgment rules are on, plainly sends prose to the endpoint in `PLAINLY_DECISIONS_URL` as soon as a document opens, and again on each save. The provider that runs the endpoint receives that text. This applies to every file the editor gives plainly, including git commit messages and jj descriptions.
 
 plainly sends each paragraph exactly as you wrote it. It does not mask the paragraph first, so inline code, URLs and link targets in the paragraph leave your machine too. Code blocks, headings, tables, front matter and git or jj comment lines are not paragraphs, so plainly does not send them.
 
-To keep a document on your machine, unset both key variables. Only the code rules run then, and they make no network requests.
+To keep a document on your machine, unset `PLAINLY_DECISIONS_URL`. Only the code rules run then, and they make no network requests.
 
 plainly never logs the text it sends. Its error messages name the failure, not the request or the reply. When the key command fails, the message quotes the first line of its stderr.
 
@@ -84,7 +98,13 @@ plainly never logs the text it sends. Its error messages name the failure, not t
 ```toml
 [language-server.plainly]
 command = "plainly"
-environment = { LIQUID_API_KEY_COMMAND = "pass show liquid/api-key" }
+
+[language-server.plainly.environment]
+PLAINLY_DECISIONS_URL = "https://api.liquid.ai/decisions/v1/systemone"
+PLAINLY_MODEL = "d1-ultra"
+PLAINLY_API_KEY_COMMAND = "pass show liquid/api-key"
+# Or a fixed key instead of the command. Set only one of the two.
+# PLAINLY_API_KEY = "..."
 
 [[language]]
 name = "markdown"

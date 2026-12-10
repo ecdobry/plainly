@@ -1,4 +1,4 @@
-//! Rules that need judgment, answered by Liquid's decision model.
+//! Rules that need judgment, answered by a System One decision model.
 //!
 //! One request carries one paragraph as the state and asks every question about it. Each
 //! answer is a choice between `clear` and `violation`, with a probability for each.
@@ -12,8 +12,6 @@ use lsp_types::DiagnosticSeverity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const MODEL: &str = "d1-ultra";
-const DEFAULT_URL: &str = "https://api.liquid.ai/decisions/v1/systemone";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLEAR: &str = "clear";
 const VIOLATION: &str = "violation";
@@ -84,7 +82,7 @@ pub fn severity(probability: f64) -> Option<DiagnosticSeverity> {
     }
 }
 
-/// Why a request to Liquid failed. No variant holds request or response text, because both
+/// Why a request to the decisions endpoint failed. No variant holds request or response text, because both
 /// can echo the paragraph.
 #[derive(Debug, PartialEq)]
 pub enum JudgeError {
@@ -107,18 +105,25 @@ impl fmt::Display for JudgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::KeyCommand(detail) => {
-                write!(f, "LIQUID_API_KEY_COMMAND failed ({detail}); run it in a shell to fix it")
+                write!(f, "PLAINLY_API_KEY_COMMAND failed ({detail}); run it in a shell to fix it")
             }
             Self::Transport(kind) => {
-                write!(f, "Liquid request failed ({kind}); check LIQUID_DECISIONS_URL")
+                write!(f, "The decisions request failed ({kind}); check PLAINLY_DECISIONS_URL")
             }
             Self::Status(401 | 403) => f.write_str(
-                "Liquid refused the key; check LIQUID_API_KEY or LIQUID_API_KEY_COMMAND",
+                "The decisions endpoint refused the key; check PLAINLY_API_KEY or \
+                 PLAINLY_API_KEY_COMMAND",
             ),
-            Self::Status(429) => f.write_str("Liquid rate-limited the request; save again later"),
-            Self::Status(status) => write!(f, "Liquid answered HTTP {status}"),
-            Self::Unreadable => f.write_str("Liquid sent a reply plainly cannot read"),
-            Self::Undecided(rule) => write!(f, "Liquid gave no valid choice for {rule}"),
+            Self::Status(429) => {
+                f.write_str("The decisions endpoint rate-limited the request; save again later")
+            }
+            Self::Status(status) => write!(f, "The decisions endpoint answered HTTP {status}"),
+            Self::Unreadable => {
+                f.write_str("The decisions endpoint sent a reply plainly cannot read")
+            }
+            Self::Undecided(rule) => {
+                write!(f, "The decisions endpoint gave no valid choice for {rule}")
+            }
         }
     }
 }
@@ -177,47 +182,55 @@ fn run_key_command(command: &str) -> Result<String, JudgeError> {
     Err(JudgeError::KeyCommand(format!("{outcome}: {reason}")))
 }
 
-/// A client for Liquid's System One decision endpoint.
-pub struct Liquid {
+/// A client for a System One decisions endpoint.
+pub struct Endpoint {
     agent: ureq::Agent,
     url: String,
+    model: String,
     key: Key,
 }
 
-impl Liquid {
-    /// Builds a client from `LIQUID_DECISIONS_URL` and one of `LIQUID_API_KEY` or
-    /// `LIQUID_API_KEY_COMMAND`. An empty variable counts as unset. The error says why the
-    /// judgment rules are off and how to turn them on.
+impl Endpoint {
+    /// Builds a client from `PLAINLY_DECISIONS_URL`, `PLAINLY_MODEL`, and one of
+    /// `PLAINLY_API_KEY` or `PLAINLY_API_KEY_COMMAND`. An empty variable counts as unset. The
+    /// error says why the judgment rules are off and which variable to set.
     pub fn from_env() -> Result<Self, String> {
         Self::from_vars(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     }
 
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let key = match (var("LIQUID_API_KEY"), var("LIQUID_API_KEY_COMMAND")) {
+        let url = var("PLAINLY_DECISIONS_URL").ok_or(
+            "PLAINLY_DECISIONS_URL is not set, so judgment rules are off. Set it to the URL of \
+             a System One decisions endpoint and restart the server.",
+        )?;
+        check_url(&url).map_err(|problem| {
+            format!(
+                "PLAINLY_DECISIONS_URL is {url:?}. {problem} Judgment rules are off. Fix it and \
+                 restart the server."
+            )
+        })?;
+        let model = var("PLAINLY_MODEL").ok_or(
+            "PLAINLY_MODEL is not set, so judgment rules are off. Set it to a decision model \
+             that the endpoint serves and restart the server.",
+        )?;
+        let key = match (var("PLAINLY_API_KEY"), var("PLAINLY_API_KEY_COMMAND")) {
             (Some(key), None) => Key::Fixed(key),
             (None, Some(command)) => Key::Command(command),
             (Some(_), Some(_)) => {
-                return Err("LIQUID_API_KEY and LIQUID_API_KEY_COMMAND are both set, so \
+                return Err("PLAINLY_API_KEY and PLAINLY_API_KEY_COMMAND are both set, so \
                             judgment rules are off. Unset one and restart the server."
                     .into());
             }
             (None, None) => {
-                return Err("Neither LIQUID_API_KEY nor LIQUID_API_KEY_COMMAND is set, so \
+                return Err("Neither PLAINLY_API_KEY nor PLAINLY_API_KEY_COMMAND is set, so \
                             judgment rules are off. Set one and restart the server."
                     .into());
             }
         };
-        let url = var("LIQUID_DECISIONS_URL").unwrap_or_else(|| DEFAULT_URL.into());
-        check_url(&url).map_err(|problem| {
-            format!(
-                "LIQUID_DECISIONS_URL is {url:?}. {problem} Judgment rules are off. Fix it and \
-                 restart the server."
-            )
-        })?;
-        Ok(Self::new(url, key))
+        Ok(Self::new(url, model, key))
     }
 
-    pub(crate) fn new(url: String, key: Key) -> Self {
+    pub(crate) fn new(url: String, model: String, key: Key) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // A followed redirect would post the paragraph again, to a host nobody configured.
@@ -225,7 +238,7 @@ impl Liquid {
             .timeout_global(Some(TIMEOUT))
             .build()
             .into();
-        Self { agent, url, key }
+        Self { agent, url, model, key }
     }
 
     /// Asks every question in [`QUESTIONS`] about one paragraph.
@@ -235,7 +248,7 @@ impl Liquid {
             .agent
             .post(&self.url)
             .header("Authorization", format!("Bearer {token}"))
-            .send_json(request(paragraph))
+            .send_json(request(&self.model, paragraph))
             .map_err(|e| JudgeError::Transport(transport_kind(&e)))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
@@ -278,7 +291,7 @@ fn transport_kind(error: &ureq::Error) -> String {
     }
 }
 
-fn request(paragraph: &str) -> Value {
+fn request(model: &str, paragraph: &str) -> Value {
     let questions: serde_json::Map<String, Value> = QUESTIONS
         .iter()
         .map(|q| {
@@ -288,7 +301,7 @@ fn request(paragraph: &str) -> Value {
             (q.rule.to_string(), question)
         })
         .collect();
-    json!({ "model": MODEL, "state": paragraph, "questions": questions })
+    json!({ "model": model, "state": paragraph, "questions": questions })
 }
 
 fn verdicts(reply: &Reply) -> Result<Vec<Verdict>, JudgeError> {
@@ -309,7 +322,7 @@ fn verdicts(reply: &Reply) -> Result<Vec<Verdict>, JudgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{answering, refusing, serve_once, stub_client};
+    use crate::testing::{STUB_MODEL, answering, refusing, serve_once, stub_client};
 
     #[test]
     fn test_a_judgment_posts_every_question_and_reads_the_violation_probability() {
@@ -319,7 +332,7 @@ mod tests {
 
         assert!(head.starts_with("POST /decisions/v1/systemone HTTP/1.1\r\n"));
         assert!(head.to_lowercase().contains("authorization: bearer key\r\n"));
-        assert_eq!(sent["model"], MODEL);
+        assert_eq!(sent["model"], STUB_MODEL);
         assert_eq!(sent["state"], "It was decided.");
         assert_eq!(sent["questions"]["passive-voice"]["type"], "choice");
         assert_eq!(sent["questions"].as_object().unwrap().len(), QUESTIONS.len());
@@ -330,16 +343,16 @@ mod tests {
     #[test]
     fn test_the_decisions_url_is_used_as_given() {
         let (base, server) = serve_once(200, answering(0.1));
-        let url = format!("{base}/gateway/liquid/decide");
-        Liquid::new(url, Key::Fixed("key".into())).judge("Text.").unwrap();
-        assert!(server.join().unwrap().0.starts_with("POST /gateway/liquid/decide HTTP/1.1"));
+        let url = format!("{base}/gateway/decisions/decide");
+        Endpoint::new(url, STUB_MODEL.into(), Key::Fixed("key".into())).judge("Text.").unwrap();
+        assert!(server.join().unwrap().0.starts_with("POST /gateway/decisions/decide HTTP/1.1"));
     }
 
     #[test]
     fn test_a_key_command_runs_for_each_request_and_its_output_is_the_token() {
         let (base, server) = serve_once(200, answering(0.1));
         let key = Key::Command("printf ' fresh-token\\n'".into());
-        Liquid::new(format!("{base}/d"), key).judge("Text.").unwrap();
+        Endpoint::new(format!("{base}/d"), STUB_MODEL.into(), key).judge("Text.").unwrap();
         let head = server.join().unwrap().0.to_lowercase();
         assert!(head.contains("authorization: bearer fresh-token\r\n"), "{head}");
     }
@@ -347,7 +360,7 @@ mod tests {
     #[test]
     fn test_a_failing_key_command_stops_the_request_and_reports_its_stderr() {
         let key = Key::Command("echo; echo 'not signed in; run login' >&2; exit 3".into());
-        let error = Liquid::new(refusing(), key).judge("Text.").unwrap_err();
+        let error = Endpoint::new(refusing(), STUB_MODEL.into(), key).judge("Text.").unwrap_err();
         let expected = "exited with status 3: not signed in; run login";
         assert_eq!(error, JudgeError::KeyCommand(expected.into()));
         assert!(error.to_string().contains("run it in a shell"));
@@ -355,22 +368,38 @@ mod tests {
 
     #[test]
     fn test_a_key_command_that_prints_nothing_fails() {
-        let error = Liquid::new(refusing(), Key::Command("true".into())).judge("Text.");
+        let key = Key::Command("true".into());
+        let error = Endpoint::new(refusing(), STUB_MODEL.into(), key).judge("Text.");
         assert_eq!(error, Err(JudgeError::KeyCommand("printed no token: no message".into())));
     }
 
+    const URL: (&str, &str) = ("PLAINLY_DECISIONS_URL", "https://llm.example/decide");
+    const MODEL: (&str, &str) = ("PLAINLY_MODEL", "decider-1");
+    const KEY: (&str, &str) = ("PLAINLY_API_KEY", "k");
+
     fn config_error(vars: &[(&str, &str)]) -> String {
         let lookup = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
-        Liquid::from_vars(lookup).err().expect("a configuration error")
+        Endpoint::from_vars(lookup).err().expect("a configuration error")
+    }
+
+    #[test]
+    fn test_a_missing_url_turns_judgment_off_and_names_the_variable() {
+        assert!(config_error(&[]).starts_with("PLAINLY_DECISIONS_URL is not set"));
+        assert!(config_error(&[MODEL, KEY]).starts_with("PLAINLY_DECISIONS_URL is not set"));
+    }
+
+    #[test]
+    fn test_a_missing_model_turns_judgment_off_and_names_the_variable() {
+        assert!(config_error(&[URL, KEY]).starts_with("PLAINLY_MODEL is not set"));
     }
 
     #[test]
     fn test_configuration_needs_exactly_one_key_source_and_an_http_url() {
-        assert!(config_error(&[]).starts_with("Neither LIQUID_API_KEY nor"));
-        let both = [("LIQUID_API_KEY", "k"), ("LIQUID_API_KEY_COMMAND", "c")];
+        assert!(config_error(&[URL, MODEL]).starts_with("Neither PLAINLY_API_KEY nor"));
+        let both = [URL, MODEL, KEY, ("PLAINLY_API_KEY_COMMAND", "c")];
         assert!(config_error(&both).contains("both set"));
-        let bad_url = [("LIQUID_API_KEY", "k"), ("LIQUID_DECISIONS_URL", "llm.example/decide")];
-        assert!(config_error(&bad_url).starts_with("LIQUID_DECISIONS_URL is \"llm.example"));
+        let bad_url = [("PLAINLY_DECISIONS_URL", "llm.example/decide"), MODEL, KEY];
+        assert!(config_error(&bad_url).starts_with("PLAINLY_DECISIONS_URL is \"llm.example"));
     }
 
     #[test]
@@ -378,7 +407,7 @@ mod tests {
         for url in
             ["http://llm.example/decide", "http://10.0.0.1:8080/d", "http://127.evil.example/d"]
         {
-            let error = config_error(&[("LIQUID_API_KEY", "k"), ("LIQUID_DECISIONS_URL", url)]);
+            let error = config_error(&[("PLAINLY_DECISIONS_URL", url), MODEL, KEY]);
             assert!(error.contains("unencrypted"), "{url}: {error}");
             assert!(error.contains("Use https"), "{url}: {error}");
         }
@@ -398,17 +427,26 @@ mod tests {
     }
 
     #[test]
-    fn test_a_key_command_and_a_url_configure_the_client() {
+    fn test_a_url_a_model_and_a_key_command_configure_the_client() {
         let vars = |name: &str| match name {
-            "LIQUID_API_KEY_COMMAND" => Some("token-helper print".to_string()),
-            "LIQUID_DECISIONS_URL" => Some("https://llm.example/decisions/v1/systemone".into()),
+            "PLAINLY_API_KEY_COMMAND" => Some("token-helper print".to_string()),
+            "PLAINLY_DECISIONS_URL" => Some("https://llm.example/decisions/v1/systemone".into()),
+            "PLAINLY_MODEL" => Some("decider-1".into()),
             _ => None,
         };
-        let client = Liquid::from_vars(vars).expect("a client");
+        let client = Endpoint::from_vars(vars).expect("a client");
         assert_eq!(client.url, "https://llm.example/decisions/v1/systemone");
+        assert_eq!(client.model, "decider-1");
         assert!(matches!(client.key, Key::Command(ref c) if c == "token-helper print"));
-        let default = Liquid::from_vars(|n| (n == "LIQUID_API_KEY").then(|| "k".into()));
-        assert_eq!(default.expect("a client").url, DEFAULT_URL);
+    }
+
+    #[test]
+    fn test_the_configured_model_is_sent_in_the_request_body() {
+        let (base, server) = serve_once(200, answering(0.1));
+        let endpoint =
+            Endpoint::new(format!("{base}/d"), "decider-7".into(), Key::Fixed("k".into()));
+        endpoint.judge("Text.").unwrap();
+        assert_eq!(server.join().unwrap().1["model"], "decider-7");
     }
 
     #[test]
@@ -419,7 +457,7 @@ mod tests {
         server.join().unwrap();
         assert_eq!(error, JudgeError::Status(401));
         assert!(!error.to_string().contains(marker));
-        assert!(error.to_string().contains("LIQUID_API_KEY"));
+        assert!(error.to_string().contains("PLAINLY_API_KEY"));
     }
 
     #[test]
