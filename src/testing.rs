@@ -1,0 +1,64 @@
+//! A one-shot HTTP server on localhost that stands in for Liquid in tests.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::thread;
+
+use serde_json::{Value, json};
+
+use crate::judge::QUESTIONS;
+
+/// Serves one HTTP request with `status` and `body`. Returns the base URL and a handle that
+/// yields the request line and headers, and the JSON body, the server received.
+pub fn serve_once(status: u16, body: String) -> (String, thread::JoinHandle<(String, Value)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut head = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut sent = vec![0; length];
+        reader.read_exact(&mut sent).unwrap();
+        let reply = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        (&stream).write_all(reply.as_bytes()).unwrap();
+        (head, serde_json::from_slice(&sent).unwrap())
+    });
+    (base, handle)
+}
+
+/// A System One reply that gives every question the same violation probability.
+pub fn answering(probability: f64) -> String {
+    let answers: serde_json::Map<String, Value> = QUESTIONS
+        .iter()
+        .map(|q| {
+            let choice = if probability >= 0.5 { "violation" } else { "clear" };
+            let probabilities = json!({ "violation": probability, "clear": 1.0 - probability });
+            let answer =
+                json!({ "type": "choice", "choice": choice, "probabilities": probabilities });
+            (q.rule.to_string(), answer)
+        })
+        .collect();
+    json!({ "answers": answers, "usage": { "input_tokens": 40, "output_tokens": 4 } }).to_string()
+}
+
+/// A base URL on localhost where nothing listens, so every connection is refused.
+pub fn refusing() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
